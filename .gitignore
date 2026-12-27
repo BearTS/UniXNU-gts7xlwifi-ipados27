@@ -14,3 +14,7 @@ __pycache__/
 /scripts/policies/**/*.bin
 *.bak
 *.bak-*
+drivers/ShengUfs/out/
+# Boot firmware drivers from your own tablet
+/package/firmware/**/*.efi
+/package/firmware/**/*.depex
