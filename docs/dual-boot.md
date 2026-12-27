@@ -2,12 +2,12 @@
 
 This branch keeps Android. Upstream installs iPadOS 27 over `userdata`; here it gets its own partition.
 
-**Status: the boot menu works on a real SM-T970, and "Restart to Android" and Power work in it. iPadOS itself has not been built or booted from this branch.**
+**Status: iPadOS 17.7.11 runs from this layout on a real SM-T970. See [install-ipados17.md](install-ipados17.md); the notes below were written for iPadOS 27.**
 
 | Part | Where it lives |
 | --- | --- |
-| Android | unchanged; `userdata` shrinks to LBA 3136000..18635519 (about 59 GiB) |
-| iPadOS | new partition `unixnu`, LBA 18635520..31218431 (48 GiB) |
+| Android | unchanged; `userdata` shrinks to LBA 3136000..13621759 (40 GiB) |
+| iPadOS | new partition `unixnu`, LBA 13621760..31218431 (about 67 GiB) |
 | Boot menu and kernel | the `recovery` partition, so a normal boot is always Android |
 
 Inside `unixnu`: the system image first, 30 GiB of Data near the end, then a 512 MiB reserve that holds the boot log.
@@ -26,7 +26,7 @@ Entering recovery makes Samsung's bootloader repeat it on every restart. `Restar
 
 Open the menu with Volume Up + Power. **Do not use `adb reboot recovery`:** it also leaves a note in `misc` that only TWRP or Android can clear, so the tablet loops.
 
-`docs/host-patches/unixnu-tablet-keys.patch` applies to UniXNU. It makes Power select an entry (scan code 0x80), and starts a highlighted entry after 5 idle seconds.
+`docs/host-patches/unixnu-tablet-keys.patch` applies to UniXNU. It makes Power select an entry (scan code 0x80).
 
 ## Testing the kernel in QEMU
 

@@ -1,7 +1,8 @@
 # UniXNU-gts7xlwifi-ipados27
 
-> **This fork's `dualboot-128gb` branch** puts iPadOS in its own partition and keeps Android. Not built or booted yet: see
-> [docs/dual-boot.md](docs/dual-boot.md). The text below is upstream's and describes installing over Android.
+> **This branch, `ipados17-sm-t970`,** runs iPadOS 17.7.11 beside Android on the SM-T970, with native Metal, rotation and motion sensors.
+> It runs on a real tablet. Start with [docs/install-ipados17.md](docs/install-ipados17.md); what we learned is in
+> [docs/findings-ipados17.md](docs/findings-ipados17.md). The text below is upstream's and describes installing over Android.
 
 **iPadOS 27.0.1 (24A446) on the Samsung Galaxy Tab S7+ Wi-Fi** (SM-T970, `gts7xlwifi`, Snapdragon 865+ / SM8250, Adreno 650),
 as a [UniXNU](https://unixnu.com/) device repository.

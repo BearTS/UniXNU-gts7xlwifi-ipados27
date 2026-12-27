@@ -1,0 +1,181 @@
+diff --git a/cpp/pm4-a650/src/emitter.cpp b/cpp/pm4-a650/src/emitter.cpp
+index 6478e46..6ace249 100644
+--- a/cpp/pm4-a650/src/emitter.cpp
++++ b/cpp/pm4-a650/src/emitter.cpp
+@@ -7971,12 +7971,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 if (local_invocations > 1024u) {
+                     return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 }
+-                const uint32_t llx = raw_llx ? raw_llx : lx;
+-                const uint32_t lly = raw_lly ? raw_lly : ly;
+-                const uint32_t llz = raw_llz ? raw_llz : lz;
+-                if (llx > lx || lly > ly || llz > lz) {
++                // The A650 has no register for a smaller last group (Mesa: A7XX only), so always run whole groups.
++                if (raw_llx > lx || raw_lly > ly || raw_llz > lz) {
+                     return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 }
++                const uint32_t llx = lx, lly = ly, llz = lz;
+                 const uint64_t gsx = static_cast<uint64_t>(gx - 1u) * static_cast<uint64_t>(lx) + static_cast<uint64_t>(llx);
+                 const uint64_t gsy = static_cast<uint64_t>(gy - 1u) * static_cast<uint64_t>(ly) + static_cast<uint64_t>(lly);
+                 const uint64_t gsz = static_cast<uint64_t>(gz - 1u) * static_cast<uint64_t>(lz) + static_cast<uint64_t>(llz);
+diff --git a/cpp/pm4-a740/include/pm4_a740/ubwc_a740.h b/cpp/pm4-a740/include/pm4_a740/ubwc_a740.h
+index 0b07c4e..bdb426e 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ubwc_a740.h
++++ b/cpp/pm4-a740/include/pm4_a740/ubwc_a740.h
+@@ -27,8 +27,8 @@ extern "C" {
+ #define NM_A740_UBWC_FLAG_HEIGHT_ALIGN   UINT32_C(16)
+ #define NM_A740_UBWC_FLAG_MIP_H_ALIGN    UINT32_C(64)
+ #define NM_A740_UBWC_FLAG_PLANE_ALIGN    UINT32_C(4096)
+-#define NM_A740_UBWC_UNCOMPRESSED_BYTE   UINT8_C(0x1F)
+-#define NM_A740_UBWC_UNCOMPRESSED_U32    UINT32_C(0x1F1F1F1F)
++#define NM_A740_UBWC_UNCOMPRESSED_BYTE   UINT8_C(0xFF)
++#define NM_A740_UBWC_UNCOMPRESSED_U32    UINT32_C(0xFFFFFFFF)
+ #define NM_A740_UBWC_MAX_MIP_LEVELS      UINT32_C(15)
+ 
+ typedef struct NmA740Ubwc4Layout {
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index d10cae2..0d2a82b 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2901,6 +2901,13 @@ static bool nm_v2_bootarg_set(const char *token) {
+     return nm_v2_bootarg_token(args, token) != nullptr;
+ }
+ 
++// Texture compression goes with sudden bus-error resets on the Tab S7+, so it stays off unless nm-ubwc=1 asks for it.
++__attribute__((constructor)) static void nm_v2_ubwc_off_by_default(void) {
++    if (nm_v2_bootarg_set("nm-ubwc=1")) return;
++    setenv("NATIVE_METAL_DISABLE_UBWC", "1", 0);
++    setenv("NM_DISABLE_UBWC_SCANOUT", "1", 0);
++}
++
+ static std::atomic<uint64_t> gNmCaUpdateBeganNs{0};
+ static std::atomic<uint64_t> gNmCaLastAskNs{0};
+ static void (*gNmCaSetDebugOption)(unsigned, bool) = nullptr;
+@@ -29631,7 +29638,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey,
+                         void *compBase = IOSurfaceGetBaseAddress(compSurf);
+                         compAlloc = IOSurfaceGetAllocSize(compSurf);
+                         if (compBase && ubwcLayout.flag_total_bytes <= (uint64_t)compAlloc) {
+-                            memset(compBase, 0x1F, (size_t)ubwcLayout.flag_total_bytes);
++                            memset(compBase, NM_A740_UBWC_UNCOMPRESSED_BYTE, (size_t)ubwcLayout.flag_total_bytes);
+                             compAddr = (uint64_t)(uintptr_t)compBase;
+                         }
+                         IOSurfaceUnlock(compSurf, 0, nullptr);
+@@ -41574,7 +41581,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+                 hasDepthArrayUbwcMip = YES;
+             }
+             if (layers > 1 && info.cpu_ptr && ubwc.flag_total_bytes <= info.size_bytes) {
+-                memset(info.cpu_ptr, 0x1F, (size_t)ubwc.flag_total_bytes);
++                memset(info.cpu_ptr, NM_A740_UBWC_UNCOMPRESSED_BYTE, (size_t)ubwc.flag_total_bytes);
+                 nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                                 info.token_kind, info.token_flags);
+             }
+@@ -41805,7 +41812,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+                                                      ubwcMip.flag_level_pitch[0],
+                                                      ubwcMip.base.flag_layer_size) == NM_V2_OK) {
+                     if (info.cpu_ptr && ubwcMip.base.flag_total_bytes <= info.size_bytes) {
+-                        memset(info.cpu_ptr, 0x1F, (size_t)ubwcMip.base.flag_total_bytes);
++                        memset(info.cpu_ptr, NM_A740_UBWC_UNCOMPRESSED_BYTE, (size_t)ubwcMip.base.flag_total_bytes);
+                         nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                                         info.token_kind, info.token_flags);
+                     }
+@@ -42797,7 +42804,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+                         void *compBase = IOSurfaceGetBaseAddress(compSurf);
+                         compAlloc = IOSurfaceGetAllocSize(compSurf);
+                         if (compBase && ubwcScanoutLayout.flag_total_bytes <= (uint64_t)compAlloc) {
+-                            memset(compBase, 0x1F, (size_t)ubwcScanoutLayout.flag_total_bytes);
++                            memset(compBase, NM_A740_UBWC_UNCOMPRESSED_BYTE, (size_t)ubwcScanoutLayout.flag_total_bytes);
+                             compAddr = (uint64_t)(uintptr_t)compBase;
+                         }
+                         IOSurfaceUnlock(compSurf, 0, nullptr);
+@@ -42852,7 +42859,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+                 if (IOSurfaceLock(iosurface, 0, nullptr) == kIOReturnSuccess) {
+                     void *initBase = IOSurfaceGetBaseAddress(iosurface);
+                     if (initBase && ubwcScanoutLayout.flag_total_bytes <= (uint64_t)allocSize) {
+-                        memset(initBase, 0x1F, (size_t)ubwcScanoutLayout.flag_total_bytes);
++                        memset(initBase, NM_A740_UBWC_UNCOMPRESSED_BYTE, (size_t)ubwcScanoutLayout.flag_total_bytes);
+                     }
+                     IOSurfaceUnlock(iosurface, 0, nullptr);
+                 }
+@@ -43228,7 +43235,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+             // Prefer UBWC 4.0 WC companion for physical rotated scanout target (cuts A2D/DPU BW dramatically).
+             const int rotUbwcMode = nm_v2_dpu_ubwc_scanout_mode(st->_dev);
+             const BOOL rotIsWs = nm_v2_is_window_server_proc();
+-            const BOOL rotNativePanel = (planeWidth == 1600u && planeHeight == 2560u);
++            const BOOL rotNativePanel = (planeWidth == 1752u && planeHeight == 2800u);
+             const BOOL rotFourCCOk = (surfFourCC == 0x26424741u || surfFourCC == 0x42475241u);
+             NmA740Ubwc4Layout rotUbwcLayout{};
+             if (rotUbwcMode != 0 && !nm_v2_is_replayd_proc() &&
+@@ -43327,7 +43334,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+                             void *compBase = IOSurfaceGetBaseAddress(compSurf);
+                             compAlloc = IOSurfaceGetAllocSize(compSurf);
+                             if (compBase && rotUbwcLayout.flag_total_bytes <= (uint64_t)compAlloc) {
+-                                memset(compBase, 0x1F, (size_t)rotUbwcLayout.flag_total_bytes);
++                                memset(compBase, NM_A740_UBWC_UNCOMPRESSED_BYTE, (size_t)rotUbwcLayout.flag_total_bytes);
+                                 compAddr = (uint64_t)(uintptr_t)compBase;
+                             }
+                             IOSurfaceUnlock(compSurf, 0, nullptr);
+diff --git a/objc/NativeAdrenoMetalV2/RustPacBoundary.c b/objc/NativeAdrenoMetalV2/RustPacBoundary.c
+index 45dbdec..9fbce59 100644
+--- a/objc/NativeAdrenoMetalV2/RustPacBoundary.c
++++ b/objc/NativeAdrenoMetalV2/RustPacBoundary.c
+@@ -1,7 +1,9 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // Zero-Vulkan arm64e PAC boundary between NativeMetal Rust core and macOS 27.3 ObjC++ / system libs.
+ // Matches PATCH/gpu-debug/NATIVE_METAL_V2_LINK_CONTRACT.md Section 4.
++#if defined(__has_feature) && __has_feature(ptrauth_calls)
+ #include <ptrauth.h>
++#endif
+ #include <dlfcn.h>
+ #include <pthread.h>
+ #include <stdint.h>
+@@ -14,12 +16,18 @@
+ // while macOS 27.3 arm64e ObjC++/libsystem expects `IA` key discriminator 0 signed pointers.
+ // Using `ptrauth_auth_and_resign` on unsigned Rust pointers would fault immediately, so
+ // strip-then-sign is required at this explicit non-PAC -> PAC boundary.
++#if defined(__has_feature) && __has_feature(ptrauth_calls)
+ #define NMB_STRIP(f) ptrauth_strip((void *)(f), ptrauth_key_function_pointer)
+ #define NMB_SIGN(f) ptrauth_sign_unauthenticated(NMB_STRIP(f), ptrauth_key_function_pointer, 0)
++#else
++#define NMB_STRIP(f) ((void *)(f))
++#define NMB_SIGN(f) ((void *)(f))
++#endif
+ 
+ // ---- Rust -> C: indirect branch stripping trampolines (used by scripts/rust-pac-rewrite.py) ----
+ // D2-P0.1: Copy into AAPCS64 intra-procedure scratch register x16 (IP0) before `xpaci` so we
+ // NEVER mutate callee-saved x19..x29 (or any caller-retained signed pointer register) in place!
++#if defined(__has_feature) && __has_feature(ptrauth_calls)
+ #define NMB_CALL(n)                                                                           \
+     __attribute__((naked, used, visibility("default"))) void nmb_pac_call_x##n(void) {        \
+         __asm__ volatile("mov x16, x" #n "\n\txpaci x16\n\tbr x16");                          \
+@@ -28,6 +36,16 @@
+     __attribute__((naked, used, visibility("default"))) void nmb_pac_call_x16(void) {         \
+         __asm__ volatile("xpaci x16\n\tbr x16");                                              \
+     }
++#else
++#define NMB_CALL(n)                                                                           \
++    __attribute__((naked, used, visibility("default"))) void nmb_pac_call_x##n(void) {        \
++        __asm__ volatile("mov x16, x" #n "\n\tbr x16");                                      \
++    }
++#define NMB_CALL_X16                                                                          \
++    __attribute__((naked, used, visibility("default"))) void nmb_pac_call_x16(void) {         \
++        __asm__ volatile("br x16");                                                           \
++    }
++#endif
+ NMB_CALL(0)  NMB_CALL(1)  NMB_CALL(2)  NMB_CALL(3)  NMB_CALL(4)  NMB_CALL(5)  NMB_CALL(6)  NMB_CALL(7)  NMB_CALL(8)  NMB_CALL(9)
+ NMB_CALL(10) NMB_CALL(11) NMB_CALL(12) NMB_CALL(13) NMB_CALL(14) NMB_CALL(15) NMB_CALL_X16 NMB_CALL(17) NMB_CALL(18) NMB_CALL(19)
+ NMB_CALL(20) NMB_CALL(21) NMB_CALL(22) NMB_CALL(23) NMB_CALL(24) NMB_CALL(25) NMB_CALL(26) NMB_CALL(27) NMB_CALL(28) NMB_CALL(29)
+diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
+index a5be5f6..ce96bce 100644
+--- a/rust/metal-plan/src/layout.rs
++++ b/rust/metal-plan/src/layout.rs
+@@ -41,8 +41,8 @@ pub const ADRENO740_UBWC_FLAG_PLANE_ALIGN: u64 = 4096;
+ /// hardware itself emits `0x1F` for incompressible blocks, whereas `0xFF` (bits[7:5]=0b111)
+ /// corrupts 13/17 formats (`RGBA16F`, `RG11B10F`, `RG16F`, `R32F`, `RG32F`, `RGBA32F`,
+ /// `Depth32F`, `RG8`, `R16*`, `RGBA16*`, `RGBA32*`) by triggering undefined compressed modes.
+-pub const ADRENO740_UBWC_UNCOMPRESSED_BYTE: u8 = 0x1F;
+-pub const ADRENO740_UBWC_UNCOMPRESSED_U32: u32 = 0x1F1F_1F1F;
++pub const ADRENO740_UBWC_UNCOMPRESSED_BYTE: u8 = 0xFF;
++pub const ADRENO740_UBWC_UNCOMPRESSED_U32: u32 = 0xFFFF_FFFF;
+ 
+ /// Bit-exact Rust mirror of `NmA740Ubwc4Layout` (`cpp/pm4-a740/include/pm4_a740/ubwc_a740.h`).
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -2,7 +2,6 @@
 version = 1
 [boot]
 timeout = 10
-select_timeout = 5
 select_scan = 128
 default = "ios27"
 [kits]
