@@ -6,9 +6,9 @@ firmware hashes are fixed to it, and the scripts stop when they do not match. Wo
 You supply your own iPadOS file (IPSW) and your own tablet's firmware. This repository holds no Apple, Samsung or Qualcomm files, and
 no ready-made image, because the finished image contains all three.
 
-> The scripts below are the commands that built the working tablet, tidied up afterwards. Kernel, firmware, graphics driver and image
-> packing were run again from these scripts, and every patch was checked against a clean copy of its source. `3-addon.sh` and `1-system.sh` as a whole, the
-> partition steps and an install on a second tablet were not.
+> The scripts below are the commands that built the working tablet, tidied up afterwards. Firmware, graphics driver, add-on, kernel and
+> image packing were run again from these scripts, and every patch was checked against a clean copy of its source. `1-system.sh` as a
+> whole, the partition steps and an install on a second tablet were not.
 
 ## Risks
 
