@@ -1,0 +1,431 @@
+From 32b9b7a92785da273e26fe01a351d6e5fbc9683b Mon Sep 17 00:00:00 2001
+From: BearTS <65192718+BearTS@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 18:15:22 +0530
+Subject: [PATCH] DarwinBoot: SM-T970 memory window and hole list
+
+---
+ DarwinBootPkg/Driver/DarwinBoot.c   |  74 +++++++++++++++++++-
+ DarwinBootPkg/Driver/DarwinBoot.inf |   1 +
+ DarwinBootPkg/Driver/DramHoles.h    | 102 ++++++++++++++++++++++++++++
+ Test/run-dram-holes-uefi.py         |  48 +++++++++++++
+ Test/test-dram-holes.py             |  84 +++++++++++++++++++++++
+ 5 files changed, 306 insertions(+), 3 deletions(-)
+ create mode 100644 DarwinBootPkg/Driver/DramHoles.h
+ create mode 100644 Test/run-dram-holes-uefi.py
+ create mode 100644 Test/test-dram-holes.py
+
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index f0f7650..05dc68a 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -19,6 +19,7 @@
+ #include "PackedRamdisk.h"
+ #include "WindowSize.h"
+ #include "MemoryWindow.h"
++#include "DramHoles.h"
+ #include "LoaderInputs.h"
+ 
+ #define WINDOW_SIZE  SIZE_256MB
+@@ -539,7 +540,7 @@ DiagDraw (CONST CHAR16 *Text, UINTN Row)
+ 
+ STATIC
+ EFI_STATUS
+-AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address)
++AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, UINT64 Lowest, UINT64 Limit, EFI_PHYSICAL_ADDRESS *Address)
+ {
+   EFI_MEMORY_DESCRIPTOR *Map;
+   EFI_MEMORY_DESCRIPTOR *Descriptor;
+@@ -570,7 +571,8 @@ AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address
+                   Descriptor->PhysicalStart + EFI_PAGES_TO_SIZE (Descriptor->NumberOfPages));
+     RunBytes = End - Descriptor->PhysicalStart;
+     if (RunBytes > BestBytes) { BestBytes = RunBytes; BestStart = Descriptor->PhysicalStart; }
+-    Candidate = ALIGN_VALUE (Descriptor->PhysicalStart, BLOCK_SIZE) + (Kernel->Base & (BLOCK_SIZE - 1));
++    Candidate = ALIGN_VALUE (MAX (Descriptor->PhysicalStart, Lowest), BLOCK_SIZE) + (Kernel->Base & (BLOCK_SIZE - 1));
++    if ((Limit < WindowSize) || (Candidate > Limit - WindowSize)) { continue; }
+     if ((Candidate < Descriptor->PhysicalStart) || (End < Candidate) || (End - Candidate < WindowSize)) { continue; }
+     Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (WindowSize), &Candidate);
+     if (!EFI_ERROR (Status)) { *Address = Candidate; break; }
+@@ -684,6 +686,28 @@ FindOutsideTable (CONST UINT8 *Tree, UINTN TreeSize, UINTN *TableOffset, UINTN *
+   return FALSE;
+ }
+ 
++// A property of the flattened tree by name: the offset and length of its value. FALSE when the tree has none.
++STATIC
++BOOLEAN
++FindProperty (CONST UINT8 *Tree, UINTN TreeSize, CONST CHAR8 *Property, UINTN *ValueOffset, UINTN *ValueLength)
++{
++  CHAR8   Name[32];
++  UINTN   Offset;
++  UINT32  Length;
++
++  ZeroMem (Name, sizeof (Name));
++  AsciiStrCpyS (Name, sizeof (Name), Property);
++  for (Offset = 0; Offset + 36 <= TreeSize; Offset += 4) {
++    if (CompareMem (Tree + Offset, Name, sizeof (Name)) != 0) { continue; }
++    Length = ReadUnaligned32 ((CONST UINT32 *)(Tree + Offset + 32)) & 0x7fffffff;
++    if (Length > TreeSize - Offset - 36) { return FALSE; }
++    *ValueOffset = Offset + 36;
++    *ValueLength = Length;
++    return TRUE;
++  }
++  return FALSE;
++}
++
+ // Fill the device tree's table from a memory map and report the usable bytes as the memory size. FALSE when the
+ // head is no longer whole, which the head allocation rules out.
+ STATIC
+@@ -826,6 +850,14 @@ Boot (
+   UINTN                           OutsideCount;
+   UINT64                          OutsideBytes;
+   DARWIN_LOADER_INPUT             Inputs[DARWIN_INPUT_COUNT];
++  UINT64                          DramLowest;
++  UINT64                          DramEnd;
++  UINTN                           HolesOffset;
++  UINTN                           HolesSlots;
++  UINTN                           HolesLength;
++  UINTN                           HolesCount;
++  UINT8                           FixedHoles[16 * DARWIN_HOLES_MAX];
++  DARWIN_HOLE                     Holes[DARWIN_HOLES_MAX + 1];
+ 
+   (VOID)This;
+   if ((Request == NULL) || (Request->Volume == NULL) || (Request->KernelPath == NULL)) { return EFI_INVALID_PARAMETER; }
+@@ -893,6 +925,22 @@ Boot (
+   OutsideCapacity = 0;
+   if (!FindOutsideTable (Tree, TreeSize, &OutsideOffset, &OutsideCapacity)) { OutsideOffset = MAX_UINTN; }
+   if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
++  DramLowest = 0;
++  DramEnd = MAX_UINT64;
++  HolesOffset = MAX_UINTN;
++  HolesSlots = 0;
++  HolesCount = 0;
++  if (FindProperty (Tree, TreeSize, "t970-dram-window", &HolesOffset, &HolesLength)) {
++    // The kernel would take firmware memory without a hole list, so a tree with only half of this is refused.
++    if (HolesLength != 16) { Status = EFI_COMPROMISED_DATA; goto Fail; }
++    DramLowest = U64 ((UINT8 *)Tree + HolesOffset);
++    DramEnd = U64 ((UINT8 *)Tree + HolesOffset + 8);
++    if ((DramLowest >= DramEnd) || ((DramLowest | DramEnd) & (DARWIN_HOLES_PAGE - 1)) || (ExcludedOffset != MAX_UINTN) ||
++        !FindProperty (Tree, TreeSize, "t970-dram-holes", &HolesOffset, &HolesLength) ||
++        (HolesLength != sizeof (FixedHoles))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
++    HolesSlots = HolesLength / 16;
++    CopyMem (FixedHoles, (UINT8 *)Tree + HolesOffset, sizeof (FixedHoles));
++  }
+   if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
+   if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
+@@ -958,7 +1006,7 @@ Boot (
+   if (EFI_ERROR (Status)) { goto Fail; }
+   RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, EFI_PAGE_SIZE);
+   if (ExcludedOffset == MAX_UINTN) {
+-    Status = AllocateWindow (&Kernel, WindowSize, &Address);
++    Status = AllocateWindow (&Kernel, WindowSize, DramLowest, DramEnd, &Address);
+     Allocated = WindowSize;
+   } else {
+     PlaceImage (BLOCK_SIZE + (Kernel.Base & (BLOCK_SIZE - 1)), &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, &Layout);
+@@ -1044,6 +1092,13 @@ Boot (
+              DarwinRangeSize ((UINT8 *)(UINTN)(TreeAddress + OutsideOffset), Index));
+     }
+   }
++  if (HolesOffset != MAX_UINTN) {
++    // For the log only; the list the kernel reads comes from the map ExitBootServices accepts.
++    HolesCount = DarwinDramHoles (Map, MapSize, Stride, Address + WindowSize, DramEnd, FixedHoles, HolesSlots, HolesSlots, Holes);
++    for (Index = 0; Index < HolesCount; Index++) {
++      Print (L"DARWINBOOT: hole 0x%lx + 0x%lx\n", Holes[Index].Base, Holes[Index].End - Holes[Index].Base);
++    }
++  }
+   if (InputsOffset != MAX_UINTN) {
+     // The inputs as this map gives them; the records XNU reads come from the map ExitBootServices accepts.
+     DarwinDescribeInputs (Map, &MapSize, Capacity, Stride, Address, WindowSize, ExcludedOffset != MAX_UINTN, Inputs);
+@@ -1119,6 +1174,10 @@ Boot (
+       DarwinDescribeInputs (Map, &MapSize, Capacity, Stride, Address, WindowSize, Excluded != NULL, Inputs);
+       DarwinWriteInputs ((UINT8 *)(UINTN)(TreeAddress + InputsOffset), Inputs);
+     }
++    if (HolesOffset != MAX_UINTN) {
++      HolesCount = DarwinDramHoles (Map, MapSize, Stride, Address + WindowSize, DramEnd, FixedHoles, HolesSlots, HolesSlots, Holes);
++      DarwinHolesWrite ((UINT8 *)(UINTN)(TreeAddress + HolesOffset), HolesSlots, Holes, HolesCount);
++    }
+     if ((Excluded != NULL) &&
+         !DescribeWindow (Map, MapSize, Stride, Address, WindowSize, HeadSize, Excluded, ExcludedCapacity, Args, &ExcludedCount)) {
+       if (Attempt == 0) { Status = EFI_LOAD_ERROR; goto Fail; }
+@@ -1127,6 +1186,15 @@ Boot (
+     Status = gBS->ExitBootServices (mImage, Key);
+     if (!EFI_ERROR (Status)) {
+       if (Excluded == NULL) {
++        if (HolesOffset != MAX_UINTN) {
++          // The kernel also uses the memory above the window, so firmware's cached writes there must be out first.
++          Cursor = Address + WindowSize;
++          for (Index = 0; Index < HolesCount; Index++) {
++            if (Holes[Index].Base > Cursor) { DarwinFlush (Cursor, Holes[Index].Base - Cursor); }
++            if (Holes[Index].End > Cursor) { Cursor = Holes[Index].End; }
++          }
++          if (DramEnd > Cursor) { DarwinFlush (Cursor, DramEnd - Cursor); }
++        }
+         DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4]);
+         CpuDeadLoop ();
+       }
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.inf b/DarwinBootPkg/Driver/DarwinBoot.inf
+index 3a199d4..6ee89a7 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.inf
++++ b/DarwinBootPkg/Driver/DarwinBoot.inf
+@@ -11,6 +11,7 @@
+   DarwinBoot.c
+   PackedRamdisk.h
+   MemoryWindow.h
++  DramHoles.h
+   LoaderInputs.h
+   BootArgs.h
+   BootVideo.h
+diff --git a/DarwinBootPkg/Driver/DramHoles.h b/DarwinBootPkg/Driver/DramHoles.h
+new file mode 100644
+index 0000000..7682e47
+--- /dev/null
++++ b/DarwinBootPkg/Driver/DramHoles.h
+@@ -0,0 +1,102 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#ifndef DARWINBOOT_DRAM_HOLES_H
++#define DARWINBOOT_DRAM_HOLES_H
++
++// gts7xlwifi: the kernel grows its memory past the loader's window by itself. /chosen/t970-dram-window gives the
++// lowest window address and the end of RAM; /chosen/t970-dram-holes gets what the kernel must skip in between.
++
++#define DARWIN_HOLES_MAX   16          // slots the kernel reads
++#define DARWIN_HOLES_PAGE  0x4000ULL   // the kernel ignores ranges that are not whole 16 KiB pages
++
++typedef struct {
++  UINT64  Base;
++  UINT64  End;
++} DARWIN_HOLE;
++
++// Add [Base, End), grown to whole pages, keeping the list sorted. A full list joins the two nearest holes, so
++// free memory may be given up but a hole is never lost.
++STATIC
++UINTN
++DarwinHoleAdd (DARWIN_HOLE *Holes, UINTN Count, UINTN Capacity, UINT64 Base, UINT64 End)
++{
++  UINTN  Index;
++  UINTN  Last;
++  UINTN  Join;
++
++  Base &= ~(DARWIN_HOLES_PAGE - 1);
++  End = (End + DARWIN_HOLES_PAGE - 1) & ~(DARWIN_HOLES_PAGE - 1);
++  for (Index = 0; (Index < Count) && (Holes[Index].End < Base); Index++) { }
++  for (Last = Index; (Last < Count) && (Holes[Last].Base <= End); Last++) {
++    if (Holes[Last].Base < Base) { Base = Holes[Last].Base; }
++    if (Holes[Last].End > End) { End = Holes[Last].End; }
++  }
++  if (Last == Index) {
++    for (Last = Count; Last > Index; Last--) { Holes[Last] = Holes[Last - 1]; }
++    Count++;
++  } else {
++    for (Join = Last; Join < Count; Join++) { Holes[Index + 1 + Join - Last] = Holes[Join]; }
++    Count -= Last - Index - 1;
++  }
++  Holes[Index].Base = Base;
++  Holes[Index].End = End;
++  if (Count <= Capacity) { return Count; }
++  Join = 0;
++  for (Index = 1; Index + 1 < Count; Index++) {
++    if (Holes[Index + 1].Base - Holes[Index].End < Holes[Join + 1].Base - Holes[Join].End) { Join = Index; }
++  }
++  Holes[Join].End = Holes[Join + 1].End;
++  for (Index = Join + 1; Index + 1 < Count; Index++) { Holes[Index] = Holes[Index + 1]; }
++  return Count - 1;
++}
++
++// Fixed (the board's own holes) plus everything in [Base, Limit) the map does not call free or loader memory.
++// Holes needs Capacity + 1 slots.
++STATIC
++UINTN
++DarwinDramHoles (
++  CONST VOID   *Map,
++  UINTN        MapSize,
++  UINTN        Stride,
++  UINT64       Base,
++  UINT64       Limit,
++  CONST UINT8  *Fixed,
++  UINTN        FixedCount,
++  UINTN        Capacity,
++  DARWIN_HOLE  *Holes
++  )
++{
++  UINTN   Count;
++  UINTN   Index;
++  UINT64  Cursor;
++  UINT64  Next;
++
++  Count = 0;
++  for (Index = 0; Index < FixedCount; Index++) {
++    if (DarwinRangeSize (Fixed, Index) != 0) {
++      Count = DarwinHoleAdd (Holes, Count, Capacity, DarwinRangeBase (Fixed, Index),
++                             DarwinRangeBase (Fixed, Index) + DarwinRangeSize (Fixed, Index));
++    }
++  }
++  for (Cursor = Base; Cursor < Limit; Cursor = Next) {
++    Cursor = DarwinRunEnd (Map, MapSize, Stride, FALSE, Cursor, Limit);
++    if (Cursor >= Limit) { break; }
++    Next = DarwinUsableNext (Map, MapSize, Stride, Cursor, Limit);
++    Count = DarwinHoleAdd (Holes, Count, Capacity, Cursor, Next);
++  }
++  return Count;
++}
++
++// Write the list as (base, size) pairs; unused slots become zero.
++STATIC
++VOID
++DarwinHolesWrite (UINT8 *Table, UINTN Slots, CONST DARWIN_HOLE *Holes, UINTN Count)
++{
++  UINTN  Index;
++
++  for (Index = 0; Index < Slots; Index++) {
++    if (Index < Count) { DarwinRangeSet (Table, Index, Holes[Index].Base, Holes[Index].End - Holes[Index].Base); }
++    else { DarwinRangeSet (Table, Index, 0, 0); }
++  }
++}
++
++#endif
+diff --git a/Test/run-dram-holes-uefi.py b/Test/run-dram-holes-uefi.py
+new file mode 100644
+index 0000000..1deac2a
+--- /dev/null
++++ b/Test/run-dram-holes-uefi.py
+@@ -0,0 +1,48 @@
++#!/usr/bin/env python3
++"""Run DarwinBoot in QEMU with the SM-T970 memory properties and read the hole list back from guest RAM.
++
++usage: run-dram-holes-uefi.py UNIXNU_TREE OUTPUT_DIR full|noholes
++"""
++import json, shutil, socket, struct, subprocess, sys, tempfile, time
++from pathlib import Path
++U, OUT, MODE = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
++shutil.rmtree(OUT, ignore_errors=True); P = OUT / 'esp/EFI/UniXNU/Payloads'; P.mkdir(parents=True); (OUT / 'esp/EFI/BOOT').mkdir()
++T = U / 'drivers/DarwinBoot/Test'
++subprocess.run([sys.executable, T / 'make-fixtures.py', P], check=True, stdout=subprocess.DEVNULL)
++extra = {'full': 344, 'noholes': 52}[MODE]
++for cmd in (['clang', '--target=aarch64-none-elf', '-c', '-DFIXTURE_WINDOW_SIZE=0x10000000', '-DFIXTURE_GOP=0', f'-DFIXTURE_ADT_EXTRA={extra}', T / 'Kernel.S', '-o', P / 'kernel.o'],
++            ['ld.lld', '-Ttext=0xfffffff007005000', '-e', '_start', P / 'kernel.o', '-o', P / 'kernel.elf'],
++            ['llvm-objcopy', '-O', 'binary', P / 'kernel.elf', P / 'code.bin']): subprocess.run([str(c) for c in cmd], check=True)
++code = (P / 'code.bin').read_bytes(); image = bytearray((P / 'kernel.macho').read_bytes()); image[0x1000:] = code.ljust(0x1000, b'\0'); (P / 'kernel.macho').write_bytes(image)
++LO, HI, FIXED = 0x58000000, 0x80000000, (0x50000000, 0x4000)
++def node(name, props=(), kids=()):
++    props = [('name', name.encode() + b'\0'), *props]
++    return struct.pack('<II', len(props), len(kids)) + b''.join(struct.pack('<32sI', k.encode(), len(v)) + v + bytes(-len(v) % 4) for k, v in props) + b''.join(kids)
++props = [('t970-dram-window', struct.pack('<QQ', LO, HI))]
++if MODE == 'full': props.append(('t970-dram-holes', struct.pack('<QQ', *FIXED).ljust(256, b'\0')))
++(P / 'kernel.macho.adt').write_bytes(node('device-tree', kids=[node('chosen', props, [node('memory-map', [('RAMDisk', bytes(16)), ('TrustCache', bytes(16))])])]))
++shutil.copyfile(U / 'package/Build/Out/AARCH64-DEBUG/UniXNU.efi', OUT / 'esp/EFI/BOOT/BOOTAA64.EFI')
++shutil.copyfile(U / 'build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi', P / 'DarwinBoot.efi')
++(OUT / 'esp/EFI/UniXNU/unixnu.toml').write_text('version = 1\n[boot]\ntimeout = 0\ndefault = "x"\n[kits]\nautoload = false\n[[driver]]\npath = "Payloads/DarwinBoot.efi"\n[[entry]]\nid = "x"\ntitle = "x"\ntype = "xnu"\npath = "Payloads/kernel.macho"\ninitrd = "Payloads/ramdisk.bin"\nargs = "darwinboot.fixture=1"\n')
++work = Path(tempfile.mkdtemp(prefix='dbh-', dir='/tmp')); fw = Path(shutil.which('qemu-system-aarch64')).resolve().parents[1] / 'share/qemu/edk2-aarch64-code.fd'
++(work / 'v.fd').open('wb').truncate(fw.stat().st_size); log = OUT / 'serial.log'
++q = subprocess.Popen(['qemu-system-aarch64', '-M', 'virt', '-accel', 'tcg', '-cpu', 'cortex-a76', '-m', '1024', '-drive', f'if=pflash,format=raw,readonly=on,file={fw}', '-drive', f'if=pflash,format=raw,file={work}/v.fd',
++  '-drive', f'if=none,id=e,format=raw,readonly=on,file=fat:{OUT}/esp', '-device', 'virtio-blk-pci,drive=e', '-nic', 'none', '-display', 'none', '-no-reboot', '-serial', f'file:{log}', '-qmp', f'unix:{work}/q,server=on,wait=off'], stderr=open(OUT / 'qemu.log', 'w'))
++try:
++    end = time.time() + 45; text = ''
++    while time.time() < end and q.poll() is None and not any(m in text for m in ('MMU-off entry PASS', 'boot refused', 'FAIL')):
++        time.sleep(.5); text = log.read_bytes().decode(errors='replace') if log.exists() else ''
++    print('\n'.join(l.strip()[-150:] for l in text.splitlines() if 'DARWINBOOT' in l)[:2500])
++    if MODE == 'noholes': assert 'boot refused' in text; print('PASS: tree without the list is refused'); sys.exit()
++    assert 'MMU-off entry PASS' in text
++    with socket.socket(socket.AF_UNIX) as s:
++        s.connect(f'{work}/q'); f = s.makefile('rwb', buffering=0); f.readline()
++        for r in ({'execute': 'qmp_capabilities'}, {'execute': 'pmemsave', 'arguments': {'val': 0x40000000, 'size': 1 << 30, 'filename': f'{work}/ram'}}):
++            f.write((json.dumps(r) + '\n').encode()); reply = json.loads(f.readline()); assert 'return' in reply, reply
++    ram = (work / "ram").read_bytes()
++    i = ram.find(b't970-dram-holes'.ljust(32, b'\0'), LO - 0x40000000); assert i > 0
++    pairs = [p for p in struct.iter_unpack('<QQ', ram[i + 36:i + 292]) if p[1]]
++    print('list in RAM at', hex(0x40000000 + i), [(hex(a), hex(n)) for a, n in pairs])
++    assert pairs[0] == FIXED and len(pairs) > 1 and pairs == sorted(pairs) and all(not (a | n) & 0x3fff for a, n in pairs) and pairs[-1][0] + pairs[-1][1] <= HI
++    print('PASS: list written at hand-off')
++finally: q.terminate(); q.wait(10); shutil.rmtree(work, ignore_errors=True)
+diff --git a/Test/test-dram-holes.py b/Test/test-dram-holes.py
+new file mode 100644
+index 0000000..96884df
+--- /dev/null
++++ b/Test/test-dram-holes.py
+@@ -0,0 +1,84 @@
++#!/usr/bin/env python3
++"""Check the SM-T970 hole list (DramHoles.h) against a simple page-by-page model."""
++import ctypes
++from pathlib import Path
++import random
++import re
++import struct
++import subprocess
++import tempfile
++
++here = Path(__file__).resolve().parent
++driver = here.parent / 'DarwinBootPkg/Driver'
++prelude = re.search(r"write_text\('''\n(.*?)#include \"MemoryWindow.h\"", (here / 'test-memory-window.py').read_text(), re.S).group(1)
++MIB, GIB, KPAGE, STRIDE = 1 << 20, 1 << 30, 0x4000, 48
++LOADER, BS_DATA, RT_DATA, RESERVED, FREE = 2, 4, 6, 0, 7
++SEC_DEBUG = (0xFFC00000, 0xB100000)
++END = 0x200000000
++
++with tempfile.TemporaryDirectory(prefix='darwinboot-holes-') as temporary:
++    work = Path(temporary)
++    (work / 't.c').write_text(prelude + '''
++#include "MemoryWindow.h"
++#include "DramHoles.h"
++void *unused[] = { (void *)DarwinWindowStart, (void *)DarwinWindowExclusions, (void *)DarwinOutsideRanges };
++size_t holes(const void *map, size_t size, size_t stride, UINT64 base, UINT64 limit, const UINT8 *fixed, size_t slots, UINT8 *table) {
++  DARWIN_HOLE list[DARWIN_HOLES_MAX + 1];
++  size_t count = DarwinDramHoles(map, size, stride, base, limit, fixed, slots, slots, list);
++  DarwinHolesWrite(table, slots, list, count);
++  return count;
++}
++''')
++    subprocess.run(['clang', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined,bounds', '-fno-sanitize-recover=all', '-shared',
++                    '-fPIC', '-I', driver, work / 't.c', '-o', work / 't.dylib'], check=True)
++    lib = ctypes.CDLL(str(work / 't.dylib'))
++    lib.holes.restype = ctypes.c_size_t
++    lib.holes.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_uint64, ctypes.c_uint64,
++                          ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p]
++
++    def holes(descriptors, base, limit=END, fixed=(SEC_DEBUG,), slots=16):
++        blob = b''.join(struct.pack('<I4xQQQQ8x', k, s, 0, n >> 12, 0) for k, s, n in descriptors)
++        given = b''.join(struct.pack('<QQ', *f) for f in fixed).ljust(16 * slots, b'\0')
++        table = ctypes.create_string_buffer(b'\xee' * (16 * slots + 1), 16 * slots + 1)
++        count = lib.holes(blob, len(blob), STRIDE, base, limit, given, slots, table)
++        assert table.raw[-1] == 0xee, 'table overrun'
++        pairs = [struct.unpack_from('<QQ', table.raw, 16 * i) for i in range(slots)]
++        assert all(p == (0, 0) for p in pairs[count:]) and all(n for _, n in pairs[:count])
++        return pairs[:count]
++
++    # All memory free: only the board's own hole stays.
++    assert holes([(FREE, 0x10AD00000, END - 0x10AD00000)], 0x140000000) == [SEC_DEBUG]
++    # Firmware memory at the top, a loader buffer, and 4 KiB edges that grow to 16 KiB.
++    top = [(FREE, 0x140000000, 0xB0000000), (BS_DATA, 0x1F0000000, 0x1000), (LOADER, 0x1F0001000, 0xFFF000),
++           (RT_DATA, 0x1F1000000, 0x5000), (FREE, 0x1F1005000, END - 0x1F1005000)]
++    assert holes(top, 0x140000000) == [SEC_DEBUG, (0x1F0000000, 0x4000), (0x1F1000000, 0x8000)]
++    # Memory the map does not list at all is a hole.
++    assert holes([(FREE, 0x140000000, 0x40000000)], 0x140000000) == [SEC_DEBUG, (0x180000000, 0x80000000)]
++
++    rng = random.Random(970)
++    joined = 0
++    for case in range(3000):
++        slots = rng.choice([2, 3, 4, 16])
++        base = 0x10AD00000 + rng.randrange(64) * 2 * MIB
++        limit = base + rng.randrange(1, 129) * 64 * 1024
++        cursor, descriptors = base, []
++        while cursor < limit:
++            size = rng.randrange(1, 40) << 12
++            if rng.random() < .9:
++                descriptors.append((rng.choice([FREE, FREE, FREE, LOADER, BS_DATA, RT_DATA, RESERVED]), cursor, size))
++            cursor += size
++        rng.shuffle(descriptors)
++        fixed = [SEC_DEBUG] if rng.random() < .8 else []
++        result = holes(descriptors, base, limit, fixed, slots)
++        usable = {p for k, s, n in descriptors if k in (FREE, LOADER) for p in range(s >> 12, (s + n) >> 12)}
++        bad = {p << 12 & ~(KPAGE - 1) for p in range(base >> 12, limit >> 12) if p not in usable}
++        covered = {p for s, n in result for p in range(max(s, base), min(s + n, limit), KPAGE)}
++        assert bad <= covered, 'firmware memory left to the kernel'
++        assert all(not s % KPAGE and not n % KPAGE for s, n in result)
++        assert all(a + b < c for (a, b), (c, _) in zip(result, result[1:])), 'sorted and apart'
++        assert not fixed or any(s <= SEC_DEBUG[0] and s + n >= sum(SEC_DEBUG) for s, n in result)
++        if covered != bad:
++            assert len(result) == slots, 'memory given up although slots were left'
++            joined += 1
++    assert joined > 100
++print(f'PASS: SM-T970 hole list: fixed hole, firmware ranges, gaps, page growth, 3000 random maps ({joined} with a full list)')
+-- 
+2.56.1
+

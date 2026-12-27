@@ -33,6 +33,9 @@ m.put(ch, 'random-seed', os.urandom(256)); m.put(ch, 'kernel-ctrr-to-be-enabled'
 # The stand-in SMMU registers (SMMU below, mapped by the kernel as device memory) lie in the guest's RAM: the VM must never hand those pages out.
 # Without this a program got one of them and the kernel panicked at its release (pmap_assert_free, 101-291 s; found 2026-12-26 with BREAK).
 m.put(ch, 't970-dram-holes', struct.pack('<2Q', 0xf5000000, 0x200000))
+if os.environ.get('T970_WINDOW'):   # the tablet's memory setup: DarwinBoot fills the list, the kernel grows to t970-dram-end
+    m.put(ch, 't970-dram-window', struct.pack('<2Q', *(int(x, 0) for x in os.environ['T970_WINDOW'].split(':'))))
+    m.put(ch, 't970-dram-holes', struct.pack('<4Q', 0xf5000000, 0x200000, 0xffc00000, 0xb100000).ljust(256, b'\0'))
 # The tablet's CPU layout (dts/gts7xlwifi.dts): 4 E, 3 P, 1 P. XNU 12377 panics on a core without a cluster type.
 layout = [('E', 0, i) for i in range(4)] + [('P', 1, i) for i in range(3)] + [('P', 2, 0)]
 for i, c in enumerate(m.child(tree, 'cpus')[2]):
