@@ -8,6 +8,8 @@
 #include "verified_root.h"
 #include "RootCommandsBridge.cpp"
 constexpr IOReturn kIOReturnNotPrivileged=0xe00002c1;
+#define UFS_TEST_FIRST_LBA 8
+#define UFS_TEST_LAST_LBA 506
 #include "../RootLayout.h"
 #include "../RootWindowRead.h"
 extern "C" int vr_host_open(const uint8_t *,size_t,const uint8_t *,uint64_t,vr_view *);

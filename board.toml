@@ -141,7 +141,7 @@ kernel_args = [
   "debug=0x14e", "use_contiguous_hint=0",
   # The development kernel panics when preemption stays off for 5 ms; seen in QEMU at _sched_startup.
   "sched_preemption_disable_debug_mode=0", "timeouts_are_fatal=0",
-  # Data (90 GB seed) lives in the store at the end of userdata; a seed above 2 GiB takes no writes without it.
+  # Data (30 GiB seed) lives in the store at the end of the unixnu partition; a seed above 2 GiB takes no writes without it.
   "data-persist=2",
   "smp=1", "armcpu-spi-ipi=1", "armcpu-spi-ipi-base=544", "armcpu-self-ipi=1",
   "native-source-storage=1", "native-ufs-root=1", "native-ufs-stream=0xe0", "native-ufs-stream2=0x4e0",
@@ -248,17 +248,9 @@ button-names = ["hold", "voldown", "volup"]
 [adt.buttons.u32]
 home-button-type = 2
 
-# Read from this unit's own GPT on 2026-12-07 (TWRP, read-only: dd of the first
-# 40 LBAs of /dev/block/sda, header magic "EFI PART" verified, 40 entries of
-# 128 B, table at LBA 2, usable 6..31218682). userdata is the last partition and
-# ends on the last usable LBA, so the whole 107.13 GiB extent is available:
-#   userdata  first_lba=3136000  last_lba=31218682  115026669568 B
-# This is NOT a new partition and no GPT field is rewritten - the image is
-# written into the existing extent. rui12366B's own board has no [userdata] at
-# all; their SHNGROOT image went to sda39, a partition this unit does not have
-# (their layout repurposed a former Windows partition). The windows themselves
-# come from profiles/os/ipados-17.7.11-21H461 (OS, Cryptex1,SystemOS).
+# Dual boot: the "unixnu" partition (48 GiB) split off the end of Android's userdata by UniXNU scripts/dual_sys.
+# Android keeps userdata at 3136000..18635519. Keep in step with drivers/ShengUfs/DualBoot.h.
 [userdata]
-first_lba = 3136000
-last_lba = 31218682
+first_lba = 18635520
+last_lba = 31218431
 lba_bytes = 4096

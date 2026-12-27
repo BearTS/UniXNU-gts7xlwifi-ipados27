@@ -175,6 +175,7 @@ with tempfile.TemporaryDirectory(prefix='ufs-qtest-') as td:
                 assert not errors, errors
                 # Persistent-store window: nothing is writable until it is opened; writes outside it are refused before any I/O.
                 block = (C.c_uint8 * 4096)(*([0x5a] * 4096))
+                lib.ufs_test_own.argtypes = [C.c_uint64, C.c_uint64]; lib.ufs_test_own(0, 511)
                 assert lib.ufs_test_write(0, 448, 1, block) == 0xe00002c2, 'Write accepted before the window was opened'
                 assert lib.ufs_test_sync() == 0xe00002d8, 'Sync accepted before the window was opened'
                 assert lib.ufs_test_store_open(448, 32) == 1 and lib.ufs_test_store_open(448, 32) == 0, 'Window must open exactly once'

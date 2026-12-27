@@ -8,12 +8,14 @@
 #include <functional>
 #include <fstream>
 #include "../RootDiagnostics.h"
+#include "../DualBoot.h"
 using IOReturn=uint32_t;
 constexpr IOReturn kIOReturnSuccess=0;
 constexpr unsigned kDataMax=131072;
+static void *IOMallocAligned(size_t bytes,size_t) { static uint8_t scratch[kDataMax];assert(bytes==kDataMax);return scratch; }
 static UfsRootDiagnostics gRootDiagnostic;
 static uint8_t header[4096],entries[16384],manifest[4096];
-static uint64_t userdata=8;
+static uint64_t userdata=kDualBootFirst;
 static unsigned reads;
 static bool failRead;
 static IOReturn hostRead4k(uint8_t,uint64_t lba,uint32_t blocks,void *out) {
@@ -32,15 +34,18 @@ static void checksums() {
   put32(header+88,rootCrc32(entries,32*128));
   put32(header+16,rootCrc32(header,92,true));
 }
+static void label(uint8_t *entry,const char *name) {
+  memset(entry+56,0,72);for(unsigned i=0;name[i];++i)entry[56+2*i]=uint8_t(name[i]);
+}
 static void fixture() {
   memset(header,0,sizeof(header)); memset(entries,0,sizeof(entries)); memset(manifest,0,sizeof(manifest));
-  reads=0; failRead=false; userdata=8;
+  reads=0; failRead=false; userdata=kDualBootFirst;
   put32(manifest+1024,0xf2f52010);
   memcpy(header,"EFI PART",8); put32(header+8,0x10000);put32(header+12,92);
-  put64(header+24,1);put64(header+32,511);put64(header+40,6);put64(header+48,506);
+  put64(header+24,1);put64(header+32,31218687);put64(header+40,6);put64(header+48,31218682);
   put64(header+72,2);put32(header+80,32);put32(header+84,128);
-  entries[0]=1; entries[16]=2;put64(entries+32,8);put64(entries+40,506);
-  for(unsigned i=0;i<8;++i)entries[56+2*i]="userdata"[i];
+  entries[0]=1; entries[16]=2;put64(entries+32,kDualBootFirst);put64(entries+40,kDualBootLast);
+  label(entries,"unixnu");
   entries[15]=0;
   for(unsigned i=0;i<15;++i)entries[i]=uint8_t(i+1);
   entries[16]=0;
@@ -101,12 +106,28 @@ int main(int argc,char **argv) {
   expect([]{put32(header+80,129);},false,0);
   expect([]{put64(header+32,UINT64_MAX);},false,0);
   expect([]{put64(header+40,2);},false,0);
-  expect([]{put64(header+48,511);},false,0);
+  expect([]{put64(header+48,31218687);},false,0);
   expect([]{put64(entries+32,1);},false,0);
   expect([]{put64(entries+40,UINT64_MAX);},false,0);
   expect([]{memset(entries,0,16);},false,0);
   expect([]{memcpy(entries+128,entries,128);},false,0);
-  expect([]{memcpy(entries+128,entries,128);put64(entries+40,100);put64(entries+128+32,101);},false,0);
+  expect([]{memcpy(entries+128,entries,128);put64(entries+40,20000000);put64(entries+128+32,20000001);},false,0);
+  // Android alone, before the split: its userdata is never opened, whatever it is called.
+  expect([]{label(entries,"userdata");put64(entries+32,3136000);put64(entries+40,31218682);},false,0);
+  expect([]{put64(entries+32,3136000);put64(entries+40,31218682);},false,0);
+  expect([]{put64(entries+32,kDualBootFirst+1);},false,0);
+  expect([]{put64(entries+32,kDualBootFirst-1);},false,0);
+  expect([]{put64(entries+40,kDualBootLast-1);},false,0);
+  expect([]{put64(entries+40,kDualBootLast+1);},false,0);
+  expect([]{label(entries,"unixnu2");},false,0);
+  {
+    fixture();memcpy(entries+128,entries,128);label(entries,"userdata");
+    put64(entries+32,3136000);put64(entries+40,kDualBootFirst-1);checksums();
+    RootLayout layout;const char *why=nullptr;
+    assert(findRootLayout(&layout,&why) && layout.manifestStatus==0);
+    assert(layout.userdataFirst==kDualBootFirst && layout.userdataLast==kDualBootLast);
+    assert(layout.logFirst==kDualBootFirst && layout.logLast==kDualBootLast);
+  }
   expect([]{failRead=true;},false,0);
   expect([]{manifest[0]^=1;},true,1);
   expect([]{put32(manifest+12,5);},true,2);
@@ -131,8 +152,6 @@ int main(int argc,char **argv) {
   }
   if(argc==2) {
     fixture();std::ifstream f(argv[1],std::ios::binary);f.read(reinterpret_cast<char *>(manifest),4096);assert(f.gcount()==4096);
-    userdata=0x2f3840;put64(entries+32,userdata);put64(entries+40,0x3d0abfa);
-    put64(header+32,0x3d0abff);put64(header+48,0x3d0abfa);
     // Only the synthetic GPT is rechecksummed. Preserve the actual on-host manifest hash.
     put32(header+88,rootCrc32(entries,4096));put32(header+16,rootCrc32(header,92,true));
     RootLayout layout;const char *why=nullptr;

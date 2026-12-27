@@ -1241,7 +1241,7 @@ struct StoreGeometry {
   bool valid;
   uint64_t first, last, imageBytes, entriesLba;
   uint32_t headerCrc, entriesCrc, entryCount;
-  uint64_t logFirst, logLast;   // gts7xlwifi: winre
+  uint64_t logFirst, logLast;   // same partition
 };
 StoreGeometry gStoreGeometry;
 uint64_t gStoreRegionFirst, gStoreRegionBlocks;
@@ -1390,11 +1390,11 @@ extern "C" int native_ufs_log_open (uint64_t *firstLba, uint64_t *blocks, const 
     if (reserveBlocks () < kLogReserveBlocks + kExportBlocks) reason = "reserve too small for the log";
     else if (partition - reserveBlocks () < imageBlocks + 1024) reason = "overlaps the root image";
     else {
-      // gts7xlwifi: the last kLogReserveBlocks of winre, the export region below them, both inside winre.
+      // gts7xlwifi: the last kLogReserveBlocks of the iPadOS partition, the export region below them.
       uint64_t first = gStoreGeometry.logLast + 1 - kLogReserveBlocks;
       // One write window covers the export region and the log: [first - kExportBlocks, first + kLogReserveBlocks).
       if (!gStoreGeometry.logLast || gStoreGeometry.logLast - gStoreGeometry.logFirst + 1 < kExportBlocks + kLogReserveBlocks)
-        reason = "no winre partition for the log";
+        reason = "partition too small for the log";
       else if (!hostLogOpen (first - kExportBlocks, kExportBlocks + kLogReserveBlocks)) reason = "window refused";
       else {
         gLogRegionFirst = first;
@@ -3022,6 +3022,8 @@ bool NativeUfs::start (IOService *provider)
   }
   bool usable = layout->manifestStatus == 0;
   if (usable) {
+    gOwnedFirst = layout->userdataFirst;
+    gOwnedLast = layout->userdataLast;
     gStoreGeometry = { true, layout->userdataFirst, layout->userdataLast, layout->imageBytes, layout->gptEntriesLba,
                        layout->gptHeaderCrc, layout->gptEntriesCrc, layout->gptEntryCount, layout->logFirst, layout->logLast };
   }
@@ -3058,11 +3060,13 @@ bool NativeUfs::startRoot (IOService *provider)
   native_ufs_root_step = 3;
   if (layout->manifestStatus != 0) {
     rootDiagnosticFailure ("root manifest rejected");
-    IOLog ("NativeUfs: no valid root manifest in userdata (status %u, magic %08x %08x)\n",
+    IOLog ("NativeUfs: no valid root manifest in unixnu (status %u, magic %08x %08x)\n",
            layout->manifestStatus, layout->magic0, layout->magic1);
     IOFree (layout, sizeof (RootLayout));
     return false;
   }
+  gOwnedFirst = layout->userdataFirst;
+  gOwnedLast = layout->userdataLast;
   gStoreGeometry = { true, layout->userdataFirst, layout->userdataLast, layout->imageBytes, layout->gptEntriesLba,
                      layout->gptHeaderCrc, layout->gptEntriesCrc, layout->gptEntryCount, layout->logFirst, layout->logLast };
   const char *names[4] = {};

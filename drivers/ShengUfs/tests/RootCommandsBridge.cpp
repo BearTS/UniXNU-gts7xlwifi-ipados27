@@ -11,7 +11,7 @@ using IOReturn = uint32_t;
 constexpr IOReturn kIOReturnSuccess=0, kIOReturnError=0xe00002bc,
   kIOReturnBadArgument=0xe00002c2, kIOReturnIOError=0xe00002ca,
   kIOReturnBusy=0xe00002d5, kIOReturnTimeout=0xe00002d6,
-  kIOReturnNotWritable=0xe00002cf, kIOReturnNotReady=0xe00002d8;
+  kIOReturnNotWritable=0xe00002cf, kIOReturnNotReady=0xe00002d8, kIOReturnNotPermitted=0xe00002e2;
 #include "../RootTransportLayout.h"
 constexpr unsigned kMicrosecondScale=1;
 constexpr unsigned kMillisecondScale=1000;
@@ -51,7 +51,9 @@ void ufs_test_reset(Callback cb, uint64_t physical) {
   gHost={memory,physical,true,false,0,nullptr}; gRootDiagnostic=UfsRootDiagnostics{};
   gStoreOpen=gLogOpen=gRootOpen=gRootWritable=false;
   gStoreFirst=gStoreBlocks=gLogFirst=gLogBlocks=gRootFirst=gRootBlocks=0;
+  gOwnedFirst=0x100;gOwnedLast=0x2ff;
 }
+void ufs_test_own(uint64_t first,uint64_t last) { gOwnedFirst=first;gOwnedLast=last; }
 uint8_t *ufs_test_memory() { return memory; }
 bool ufs_test_poisoned() { return gHost.poisoned; }
 bool ufs_test_stop_queue() { const char *why=nullptr; return hostStopQueue(&why); }

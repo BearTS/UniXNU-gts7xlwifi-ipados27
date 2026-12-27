@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""gts7xlwifi copy of UniXNU-alioth 520581a scripts/read-sheng-log.py, reading winre (sda40).
+"""gts7xlwifi copy of UniXNU-alioth 520581a scripts/read-sheng-log.py, reading the end of the unixnu partition.
 
 Read the persistent boot log back and decode it into one directory per boot.
 
 This is the reader half of docs/zh/porting/log-capture.md steps 4-6 for this board. The
 format is the one package/BootLog.c writes: block 0 is the header, blocks 1..32 the kernel
 message buffer, then text slots of LogSlotBlocks blocks each, starting at LogSlotFirst. The
-window is the last kLogReserveBlocks of userdata, and the header names its own absolute LBA,
+window is the last kLogReserveBlocks of unixnu, and the header names its own absolute LBA,
 so a header that is present always agrees with where it was read from.
 
-The device is read through whatever recovery is running with adb up (this board uses TWRP in
-a boot slot), because the reader image the sheng example uses is built for sm8550. The source
+The device is read from rooted Android over adb (dual boot replaces the recovery). The source
 partition is only read, never written.
 
   read-sheng-log.py --port <adb serial> --out build/sheng-logs
@@ -40,31 +39,19 @@ BLOCK = 4096
 MSG_FIRST, MSG_BLOCKS = 1, 32
 SLOT_FIRST, SLOT_BLOCKS = 33, 16
 MAGIC = b'SHLOG001'
-# Where the window sits, in the units dd uses. /dev/block/by-name/userdata is a partition, so
-# dd's skip counts blocks from the partition start, not from the disk: 59,086,843 is the last
-# 8192 blocks of a 59,095,035-block partition. The absolute LBA (61,872,123 here) is what the
-# header records, and the two differ by the partition's first_lba (0x2a8000); passing the
-# absolute value to dd seeks past the end of the partition and reads nothing at all.
-# gts7xlwifi: the window is the last 8192 blocks of winre (sda40): 262,395 blocks starting at absolute LBA
-# 62,196,480 (sysfs start 497,571,840 x 512 / 4096), so skip 254,203. ShengUfs writes it only there.
-DEFAULT_FIRST_LBA = 62196480
-DEFAULT_SKIP = 254203
+# dd counts from the start of the partition; the header records the absolute LBA (board.toml [userdata]).
+DEFAULT_FIRST_LBA = 18635520
 DEFAULT_COUNT = 8192
+DEFAULT_SKIP = 31218431 + 1 - 18635520 - DEFAULT_COUNT
 
 
 def read_via_adb(serial, skip, count, path):
-    target = '/tmp/sheng-log.bin'
-    cmd = ['adb']
-    if serial:
-        cmd += ['-s', serial]
-    # stdin must be closed: `adb shell` forwards its own stdin to the remote command, so a
-    # caller whose stdin never ends (a background job, a pipe) leaves dd running forever.
-    rc = subprocess.run(cmd + ['shell', 'dd if=/dev/block/by-name/winre of=%s bs=4096 skip=%d count=%d'
-                               % (target, skip, count)], stdin=subprocess.DEVNULL).returncode
-    if rc:
-        return False
-    rc = subprocess.run(cmd + ['pull', target, path], stdin=subprocess.DEVNULL).returncode
-    return rc == 0
+    cmd = ['adb'] + (['-s', serial] if serial else [])
+    dd = 'dd if=/dev/block/by-name/unixnu bs=4096 skip=%d count=%d 2>/dev/null' % (skip, count)
+    # stdin is closed because adb forwards it and dd would then never end.
+    with open(path, 'wb') as out:
+        rc = subprocess.run(cmd + ['exec-out', "su -c '%s'" % dd], stdin=subprocess.DEVNULL, stdout=out).returncode
+    return rc == 0 and os.path.getsize(path) == count * BLOCK
 
 
 def text(raw):
@@ -106,11 +93,11 @@ def slot_text(d, h, index):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--port', help='adb serial; read the window from the running recovery')
+    ap.add_argument('--port', help='adb serial; read the window from rooted Android')
     ap.add_argument('--image', help='decode a window already copied off the device')
     ap.add_argument('--out', default='build/sheng-logs')
     ap.add_argument('--skip', type=int, default=DEFAULT_SKIP,
-                    help='blocks from the start of the userdata partition to the window')
+                    help='blocks from the start of the unixnu partition to the window')
     ap.add_argument('--first-lba', type=lambda v: int(v, 0), default=DEFAULT_FIRST_LBA,
                     help='the partition first_lba from board.toml, added back for the header check')
     ap.add_argument('--count', type=int, default=DEFAULT_COUNT)

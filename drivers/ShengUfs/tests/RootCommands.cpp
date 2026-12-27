@@ -87,7 +87,7 @@ static void testWholeUserdataRouting()
   assert(ufs_test_root_open(0x100,4,false));
   assert(!ufs_test_root_open(0x100,4,true));
   assert(!ufs_test_store_open(0x200,1));
-  assert(!ufs_test_log_open(0x200,1));
+  assert(!ufs_test_log_open(0x103,1));   // the log may sit beside the root window, not on it
   assert(ufs_test_root_read(0x100,1,out.data())==0);
   assert(out[0]==0x7b);
   auto oldWrites=writes, oldReleases=releases;
@@ -118,6 +118,27 @@ static void testWholeUserdataRouting()
   assert(writes==oldWrites);
   assert(ufs_test_root_sync()==0);
   ufs_test_root_close();
+}
+
+// Even with a window wrongly opened over Android, no command may reach the device.
+static void testWritesStayInPartition()
+{
+  std::array<uint8_t,8192> src{};
+  const uint64_t first=18635520,last=31218431;
+  reset();
+  ufs_test_own(1,0);
+  assert(ufs_test_store_open(0,0xfffffffe));
+  auto oldWrites=writes;
+  assert(ufs_test_write(0,first,1,src.data())==kIOReturnNotPermitted);
+  ufs_test_own(first,last);
+  for(uint64_t lba:{uint64_t(0),uint64_t(1),uint64_t(3136000),first-1,last+1,uint64_t(31218682)})
+    assert(ufs_test_write(0,lba,1,src.data())==kIOReturnNotPermitted);
+  assert(ufs_test_write(0,first-1,2,src.data())==kIOReturnNotPermitted);
+  assert(ufs_test_write(0,last,2,src.data())==kIOReturnNotPermitted);
+  assert(ufs_test_write(0,first,0,src.data())==kIOReturnNotPermitted);
+  assert(writes==oldWrites);
+  assert(ufs_test_write(0,first,2,src.data())==0 && ufs_test_write(0,last,1,src.data())==0);
+  assert(writes>oldWrites);
 }
 
 static void testWholeUserdataReadOnly()
@@ -179,5 +200,6 @@ int main()
   assert(registers[0x50/4]==0xcb5e9000 && registers[0x54/4]==8);
   testWholeUserdataRouting();
   testWholeUserdataReadOnly();
+  testWritesStayInPartition();
   puts("PASS: actual command/queue path and whole-userdata root window; malformed DMA responses, bounds, short reads, sense, quarantine, queue refusal and full-width DMA");
 }

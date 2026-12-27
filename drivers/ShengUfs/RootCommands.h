@@ -362,7 +362,7 @@ static bool hostLogOpen (uint64_t first, uint64_t blocks)
 {
   if (gLogOpen || !blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
   if (gStoreOpen && first < gStoreFirst + gStoreBlocks && gStoreFirst < first + blocks) return false;
-  // gts7xlwifi: the log (winre) may sit beside the open Data root route (sda39) as long as the two do not overlap.
+  // gts7xlwifi: the log may sit beside the open Data root route as long as the two do not overlap.
   if (gRootOpen && first < gRootFirst + gRootBlocks && gRootFirst < first + blocks) return false;
   gLogFirst = first;
   gLogBlocks = blocks;
@@ -390,12 +390,15 @@ static bool hostStoreOpen (uint64_t first, uint64_t blocks)
 }
 
 // WRITE(10) of `blocks` 4096-byte blocks from src to lba on LUN 0; the range must lie inside one open window.
-// gts7xlwifi: and, whatever the windows say, inside this unit's "userdata" partition (sda36, read from the tablet 2026-12-26:
-// 512-byte start 25088000, size 224661464). "super" (sda28) holds the working iPadOS 17 and is never written by this kernel.
-static constexpr uint64_t kOwnFirst = 3136000ULL, kOwnBlocks = 28082683ULL;
+// Whatever the windows say, no write leaves the iPadOS partition. The range is empty until that partition has been found.
+static uint64_t gOwnedFirst = 1, gOwnedLast = 0;
+static bool hostOwned (uint64_t lba, uint32_t blocks)
+{
+  return blocks && gOwnedFirst <= gOwnedLast && lba >= gOwnedFirst && lba <= gOwnedLast && blocks - 1 <= gOwnedLast - lba;
+}
 static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = false)
 {
-  if (lba < kOwnFirst || lba - kOwnFirst >= kOwnBlocks || blocks > kOwnBlocks - (lba - kOwnFirst)) return kIOReturnNotPermitted;
+  if (!hostOwned (lba, blocks)) return kIOReturnNotPermitted;
   if (!gHost.ready || !src || !blocks || blocks > kDataMax / 4096 || lun != 0 || !hostInWindow (lba, blocks)) {
     return kIOReturnBadArgument;
   }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
+#include "DualBoot.h"
 // Shared production parser. Requires hostRead4k, SHA256, diagnostics and C memory primitives.
 // ---- LUN 0 GPT and the root-image manifest -------------------------------------------------
 struct RootWindow {
@@ -11,7 +12,7 @@ struct RootWindow {
 
 struct RootLayout {
   uint64_t userdataFirst, userdataLast;   // 4096-byte LBAs on LUN 0
-  uint64_t logFirst, logLast;             // gts7xlwifi: the old Windows recovery partition "winre" (sda40), the diagnostic log's home; 0/0 if absent
+  uint64_t logFirst, logLast;             // same partition; the diagnostic log sits in its end reserve
   uint32_t lbaBytes;                      // Logical block size reported by the device
   uint8_t typeGuid[16];                   // GPT partition type GUID, on-disk byte order
   uint8_t uniqueGuid[16];                 // GPT partition unique GUID, on-disk byte order
@@ -90,7 +91,7 @@ static bool rootEntryUsed (const uint8_t *entry)
   return used != 0;
 }
 
-// Find the partition named "userdata" in LUN 0's primary GPT (4096-byte sectors), then read the
+// Find the "unixnu" partition in LUN 0's primary GPT (4096-byte sectors), then read the
 // manifest at its first block. Read-only. Returns false only if the GPT itself is unusable.
 static bool findRootLayout (RootLayout *layout, const char **why)
 {
@@ -144,14 +145,8 @@ static bool findRootLayout (RootLayout *layout, const char **why)
     *why = "GPT entries CRC";
     return false;
   }
-  // gts7xlwifi: rui's own unit was a Windows dual-boot machine, so the iPadOS root image and Data
-  // lived in the former Windows partition (sda39, GPT label "windows") and Android userdata was
-  // deliberately never opened. THIS unit has no Windows partition at all: its GPT has no "windows"
-  // and no "winre", which is why the boot page reported "no userdata partition" (probe=23 match=1
-  // root=2) and why no SHLOG001 log was ever written. The root image is flashed to Android
-  // userdata (sda36) here, with the owner's agreement that nothing on it matters, so that is the
-  // partition to open. The failure string below still says "userdata" and is now literally true.
-  static const char wanted[] = "userdata";   // iPadOS 27: 14 GB of images do not fit in "super"; userdata was emptied 2026-12-26
+  // Dual boot: only the partition split off for iPadOS is opened. Android's userdata is never matched.
+  static constexpr auto &wanted = kDualBootPartition;
   bool found = false;
   for (uint32_t index = 0; index < count; index++) {
     const uint8_t *entry = gScratch + index * 128;
@@ -175,41 +170,28 @@ static bool findRootLayout (RootLayout *layout, const char **why)
         break;
       }
     }
-    // gts7xlwifi: rui's log went to "winre", the old Windows recovery partition. This unit has no
-    // winre, so native_ufs_log_open refused every boot with "no winre partition for the log" and
-    // no SHLOG001 was ever written - which is why the screen was the only diagnostic channel.
-    // Point it at userdata instead: the log takes the last kLogReserveBlocks (32 MiB) and the
-    // kExportBlocks (256 MiB) below them, i.e. the last 288 MiB, all inside the 1024 MiB default
-    // reserve at the end of the partition. The flashed root image is 8.74 GiB at the start of a
-    // 107 GiB partition, so the two cannot meet, and native_ufs_log_open still enforces that with
-    // its "overlaps the root image" check.
-    static const char logWanted[] = "userdata";   // iPadOS 27: 14 GB of images do not fit in "super"; userdata was emptied 2026-12-26
-    bool logMatch = true;
-    for (unsigned c = 0; c < sizeof (logWanted); c++) {
-      if (entry[56 + 2 * c] != static_cast<uint8_t> (logWanted[c]) || entry[57 + 2 * c] != 0) {
-        logMatch = false;
-        break;
-      }
-    }
-    if (logMatch) {
-      layout->logFirst = entryFirst;
-      layout->logLast = entryLast;
-    }
     if (match) {
       if (found) {
-        *why = "duplicate userdata partition";
+        *why = "duplicate unixnu partition";
         return false;
       }
       layout->userdataFirst = le64 (entry + 32);
       layout->userdataLast = le64 (entry + 40);
+      // The log lives in the reserve at the end of the same partition.
+      layout->logFirst = layout->userdataFirst;
+      layout->logLast = layout->userdataLast;
       layout->lbaBytes = 4096;
       memcpy (layout->typeGuid, entry, 16);
       memcpy (layout->uniqueGuid, entry + 16, 16);
       found = true;
     }
   }
-  if (!found || layout->userdataLast < layout->userdataFirst) {
-    *why = "no userdata partition";
+  if (!found) {
+    *why = "no unixnu partition";
+    return false;
+  }
+  if (!dualBootGeometry (layout->userdataFirst, layout->userdataLast)) {
+    *why = "unixnu partition has unexpected bounds";
     return false;
   }
   gRootDiagnostic.first = layout->userdataFirst;
