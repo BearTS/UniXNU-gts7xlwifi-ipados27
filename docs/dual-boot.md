@@ -2,7 +2,7 @@
 
 This branch keeps Android. Upstream installs iPadOS 27 over `userdata`; here it gets its own partition.
 
-**Status: source and host tests only. Nothing from this branch has been built or booted on a tablet yet.**
+**Status: the boot menu works on a real SM-T970, and "Restart to Android" and Power work in it. iPadOS itself has not been built or booted from this branch.**
 
 | Part | Where it lives |
 | --- | --- |
@@ -19,6 +19,14 @@ Inside `unixnu`: the system image first, 30 GiB of Data near the end, then a 512
 - `docs/menu/unixnu-dualboot.toml` has no entry that erases Data.
 
 `python3 -m unittest discover tests` checks all of this on a Mac.
+
+## Getting back to Android
+
+Entering recovery makes Samsung's bootloader repeat it on every restart. `RestartReasonDxe` (in `package/firmware`) stores Samsung's normal boot code, 0x14, in the PM8150 restart register before each restart, and the bootloader then forgets recovery. Nothing on storage is written.
+
+Open the menu with Volume Up + Power. **Do not use `adb reboot recovery`:** it also leaves a note in `misc` that only TWRP or Android can clear, so the tablet loops.
+
+`docs/host-patches/unixnu-tablet-keys.patch` applies to UniXNU. It makes Power select an entry (scan code 0x80), and starts a highlighted entry after 5 idle seconds.
 
 ## Still open
 

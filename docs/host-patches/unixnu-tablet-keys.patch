@@ -1,0 +1,138 @@
+diff --git a/docs/reference/boot-configuration.md b/docs/reference/boot-configuration.md
+index 558372e..5e503d7 100644
+--- a/docs/reference/boot-configuration.md
++++ b/docs/reference/boot-configuration.md
+@@ -40,6 +40,8 @@ theme = "default"
+ | `timeout` | 5 | Seconds. Negative waits for input |
+ | `rotate` | 0 | Idle highlight rotation in seconds. 0 disables it |
+ | `fallback_timeout` | 10 | Timeout when no input device exists |
++| `select_timeout` | 0 | Idle seconds before the highlighted entry boots after a key press; 0 waits for Enter |
++| `select_scan` | 0 | Extra UEFI scan code that acts as Enter, for a Power button with its own code |
+ | `connect_all` | true | Calls `ConnectController` on every handle |
+ | `default` | first entry | Entry id or index |
+ 
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Config.c b/package/UniXNUPkg/Library/UniXNULib/Config.c
+index 59db487..9beadb1 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Config.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
+@@ -1389,6 +1389,8 @@ ApplyRoot (
+   Config->Timeout         = (INTN)TomlGetInteger (Boot, "timeout", 5);
+   Config->RotateSeconds   = (UINTN)MAX (0, TomlGetInteger (Boot, "rotate", 0));
+   Config->FallbackTimeout = (UINTN)MAX (1, TomlGetInteger (Boot, "fallback_timeout", 10));
++  Config->SelectTimeout   = (UINTN)MAX (0, TomlGetInteger (Boot, "select_timeout", 0));
++  Config->SelectScan      = (UINTN)MAX (0, TomlGetInteger (Boot, "select_scan", 0));
+   Config->ConnectAll      = TomlGetBoolean (Boot, "connect_all", TRUE);
+ 
+   Ui              = TomlGet (Root, "ui");
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+index e3a1220..c416919 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
++++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+@@ -266,6 +266,8 @@ typedef struct {
+   UINTN          DefaultIndex;
+   UINTN          RotateSeconds;    ///< Idle highlight rotation step, 0 = off.
+   UINTN          FallbackTimeout;  ///< Used when Timeout < 0 and no input exists.
++  UINTN          SelectTimeout;    ///< Idle seconds before a highlighted entry boots, 0 = off.
++  UINTN          SelectScan;       ///< Extra scan code that acts as Enter, 0 = none.
+   BOOLEAN        ConnectAll;       ///< ConnectController all handles after drivers.
+   //
+   // [ui]
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+index e3e4619..d50c6e5 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+@@ -5,6 +5,8 @@
+   - No input device: the timeout always runs (fallback_timeout replaces a
+     negative timeout) and the highlight rotates through the entries.
+   - Any key press stops both the countdown and the rotation.
++  - With select_timeout, the highlighted entry boots after that many idle
++    seconds, for devices with no usable Enter key.
+   - The countdown always boots the default entry; rotation is display only.
+ 
+   Copyright (c) 2026, UniXNU contributors. All rights reserved.
+@@ -62,6 +64,7 @@ VOID
+ DrawCountdown (
+   IN UNIXNU_UI      *Ui,
+   IN UNIXNU_CONFIG  *Config,
++  IN UINTN      Entry,
+   IN INTN       RemainingMs,
+   IN BOOLEAN    HasInput
+   )
+@@ -73,7 +76,7 @@ DrawCountdown (
+       Line,
+       sizeof (Line),
+       L"Booting %s in %u s",
+-      Config->Entries[Config->DefaultIndex].Title,
++      Config->Entries[Entry].Title,
+       (UINT32)((RemainingMs + 999) / 1000)
+       );
+   } else {
+@@ -106,6 +109,7 @@ UniXNUMenuRun (
+   UINTN          RotateAccum;
+   INTN           LastShownSecond;
+   UINTN          Count;
++  CHAR16         KeyText[64];
+ 
+   Count    = Config->EntryCount;
+   Selected = Config->DefaultIndex;
+@@ -132,8 +136,9 @@ UniXNUMenuRun (
+   UniXNUUiDrawStatus (
+     Ui,
+     1,
+-    HasInput ? L"Up/Down: select    Enter: boot    1-9: boot entry    Esc: stop timer"
+-             : L"No input device: the default entry boots when the timer ends"
++    !HasInput ? L"No input device: the default entry boots when the timer ends"
++              : (Config->SelectTimeout > 0) ? L"Up/Down: select    then wait, or Enter: boot"
++                                            : L"Up/Down: select    Enter: boot    1-9: boot entry    Esc: stop timer"
+     );
+   if (Ui->Notice[0] != L'\0') {
+     UniXNUUiDrawStatus (Ui, 2, Ui->Notice);
+@@ -174,7 +179,7 @@ UniXNUMenuRun (
+     INTN  Second = (RemainingMs < 0) ? -1 : (RemainingMs + 999) / 1000;
+ 
+     if (Second != LastShownSecond) {
+-      DrawCountdown (Ui, Config, RemainingMs, HasInput);
++      DrawCountdown (Ui, Config, UserActive ? Selected : Config->DefaultIndex, RemainingMs, HasInput);
+       LastShownSecond = Second;
+     }
+ 
+@@ -188,6 +193,11 @@ UniXNUMenuRun (
+       if (RemainingMs > 0) {
+         RemainingMs -= TICK_MS;
+         if (RemainingMs <= 0) {
++          if (UserActive) {
++            UniXNULog ("menu: idle, booting selected %u", (UINT32)Selected);
++            break;
++          }
++
+           UniXNULog ("menu: timeout, booting default %u", (UINT32)Config->DefaultIndex);
+           Selected = Config->DefaultIndex;
+           break;
+@@ -216,6 +226,11 @@ UniXNUMenuRun (
+         Selected    = Config->DefaultIndex;
+       }
+ 
++      if (Config->SelectTimeout > 0) {
++        RemainingMs     = (INTN)Config->SelectTimeout * 1000;
++        LastShownSecond = -2;
++      }
++
+       if ((Key.ScanCode == SCAN_UP) || (Key.UnicodeChar == L'k')) {
+         Selected = (Selected + Count - 1) % Count;
+       } else if ((Key.ScanCode == SCAN_DOWN) || (Key.UnicodeChar == L'j')) {
+@@ -229,10 +244,14 @@ UniXNUMenuRun (
+         UniXNULog ("menu: key %c, booting %u", Key.UnicodeChar, (UINT32)Selected);
+         break;
+       } else if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED) ||
+-                 (Key.UnicodeChar == L' ') || (Key.ScanCode == SCAN_RIGHT) || (Key.ScanCode == SCAN_SUSPEND))
++                 (Key.UnicodeChar == L' ') || (Key.ScanCode == SCAN_RIGHT) || (Key.ScanCode == SCAN_SUSPEND) ||
++                 ((Config->SelectScan != 0) && (Key.ScanCode == Config->SelectScan)))
+       {
+         UniXNULog ("menu: enter, booting %u", (UINT32)Selected);
+         break;
++      } else {
++        UnicodeSPrint (KeyText, sizeof (KeyText), L"Unknown key: scan %04x, char %04x", Key.ScanCode, Key.UnicodeChar);
++        UniXNUUiDrawStatus (Ui, 2, KeyText);
+       }
+     }
+ 

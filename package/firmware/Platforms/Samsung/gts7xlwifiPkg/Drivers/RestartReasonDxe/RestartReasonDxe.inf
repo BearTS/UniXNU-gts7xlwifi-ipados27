@@ -1,0 +1,26 @@
+[Defines]
+  INF_VERSION    = 0x0001001B
+  BASE_NAME      = RestartReasonDxe
+  FILE_GUID      = 6F0B0A5E-2F0B-4C55-9F0B-5B8D3B7D1D27
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT    = RestartReasonEntry
+
+[Sources]
+  RestartReasonDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  QcomPkg/QcomPkg.dec
+
+[LibraryClasses]
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Protocols]
+  gQcomPmicPonProtocolGuid
+  gEfiResetNotificationProtocolGuid
+
+[Depex]
+  gQcomPmicPonProtocolGuid AND gEfiResetNotificationProtocolGuid
