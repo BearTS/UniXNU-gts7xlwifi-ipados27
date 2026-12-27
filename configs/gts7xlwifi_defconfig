@@ -52,13 +52,10 @@ CONFIG_XNU_OWNER_CACHE_MOUNT=y
 CONFIG_XNU_OWNER_CACHE_STARTUP=y
 CONFIG_XNU_OWNER_BOOT_MANIFEST=y
 CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
-# Data: not a RAM seed. patches/xnu/t970-ufs-data-mount.patch replaces the md0 branch with the
-# ShengUfs Data container lookup (volume 5915374F-7A58-4BD3-9C6F-0BD63348ACEA: rebuilt 2026-10-31 the
-# UniXNU way, the OS image's own private/var plus the skip-setup preferences, in
-# deploy/data-rebuild-20261031), so CONFIG_XNU_NATIVE_RAM_BLOCK stays off.
+# Data: a seed in the payload with its changes kept in the unixnu partition, as on 27.
+CONFIG_XNU_NATIVE_RAM_BLOCK=y
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="2724696B-DA22-49AF-8A92-6DD75D74D986"
 CONFIG_XNU_OWNER_DATA_MOUNT=y
-# The Data volume lives on UFS (t970-ufs-data), so the payload carries no RAM seed (local check in scripts/unixnu/payload.py).
-CONFIG_XNU_STORAGE_DATA_VOLUME=y
 # The GOP framebuffer path (GopFramebuffer + package/LegacyDisplayProbe.cpp): bsd_init.c calls
 # native_legacy_display_late_probe() on this switch and build-xnu-4k-baseline.sh force-loads
 # build/native-legacy-display/libNativeLegacyDisplay.late.a. Same as UniXNU-alioth.

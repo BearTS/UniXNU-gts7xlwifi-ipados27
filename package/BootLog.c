@@ -105,6 +105,9 @@ extern int t970_dpu_timing_row(char *, size_t) __attribute__((weak_import));
 extern volatile uint32_t native_t970_direct[11] __attribute__((weak_import));
 extern volatile uint32_t native_t970_qos[8] __attribute__((weak_import));
 extern volatile uint32_t native_t970_frame[4] __attribute__((weak_import));
+extern volatile uint32_t native_t970_early[3] __attribute__((weak_import));
+extern volatile uint32_t native_t970_kick_skipped[2] __attribute__((weak_import));
+extern unsigned boot_cpu_rows(char rows[][300], unsigned max) __attribute__((weak_import));
 extern volatile uint64_t native_t970_gpu_time[8][6] __attribute__((weak_import));
 extern volatile uint32_t native_t970_gpu_khz __attribute__((weak_import));
 extern volatile uint32_t native_legacy_formats[10] __attribute__((weak_import));
@@ -119,6 +122,7 @@ extern volatile uint64_t native_gop_wait_stats[7] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_fence_wait[8] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_stall[24] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_stall_mem[59] __attribute__((weak_import));
+extern volatile uint32_t native_t970_fault_dump[3][64] __attribute__((weak_import));
 // Adreno650 NativeAdrenoVm.cpp (periph13): the last 256 maps and unmaps {IOVA >> 12, pages, ASID, seq} and the VM failures.
 extern volatile uint32_t native_adreno_map_ring[256][4] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_unmap_ring[256][4] __attribute__((weak_import));
@@ -195,7 +199,13 @@ extern volatile int32_t t970_haptics[8] __attribute__((weak_import));
 extern volatile int32_t t970_sensors[16] __attribute__((weak_import));
 extern volatile int32_t t970_accel[8] __attribute__((weak_import));
 extern volatile uint32_t t970_sensors_srv[8] __attribute__((weak_import));
+extern volatile int32_t t970_sensors_rpc[9] __attribute__((weak_import));
 extern char t970_sensors_text[96] __attribute__((weak_import));
+extern char t970_sensors_crash[200] __attribute__((weak_import));
+extern volatile int native_t970_turned __attribute__((weak_import));
+extern volatile uint32_t t970_sensors_pins[24] __attribute__((weak_import));
+extern volatile uint32_t t970_sensors_events[16][3] __attribute__((weak_import));
+extern volatile uint32_t t970_sensors_event_count __attribute__((weak_import));
 extern volatile uint32_t native_accel_hid[5] __attribute__((weak_import));
 extern volatile uint32_t native_orient_hid[5] __attribute__((weak_import));
 extern volatile uint32_t native_gyro_hid[5] __attribute__((weak_import));
@@ -1380,6 +1390,18 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     }
     at = put(out, at, cap, row, sizeof row);
   }
+  if (&boot_cpu_rows) {
+    static char rows[6][300];
+    const unsigned n = boot_cpu_rows(rows, 6);
+    for (unsigned i = 0; i < n; ++i) at = put(out, at, cap, rows[i], sizeof rows[i]);
+  }
+  if (&native_t970_early || &native_t970_kick_skipped) {
+    char row[120];
+    snprintf(row, sizeof row, "[t970 frames] early %u overlap %u off %u | busy gpu left alone %u last %u", &native_t970_early ? native_t970_early[0] : 0,
+             &native_t970_early ? native_t970_early[1] : 0, &native_t970_early ? native_t970_early[2] : 0,
+             &native_t970_kick_skipped ? native_t970_kick_skipped[0] : 0, &native_t970_kick_skipped ? native_t970_kick_skipped[1] : 0);
+    at = put(out, at, cap, row, sizeof row);
+  }
   if (&native_t970_frame && &native_legacy_direct) {
     char row[300];
     snprintf(row, sizeof row, "[frame time] frames %u compose us%u max%u over33 %u | gpu wait n%u us%u max%u | latch us%u max%u late%u | fmt 8bit %u cmp %u half %u refused %u:%x",
@@ -1868,6 +1890,12 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              (int)a[0], (int)a[1], (int)a[2], (int)a[3], (int)a[4], (int)a[5], (int)a[6], (unsigned)a[7],
              v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
     at = put(out, at, cap, row, sizeof row);
+    if (&t970_sensors_rpc && t970_sensors_rpc[0]) {
+      const volatile int32_t *r = t970_sensors_rpc;
+      snprintf(row, sizeof row, "[sensors files] step=%d err=%d requests=%d opens=%d reads=%d writes=%d missing=%d refused=%d supply=%d", (int)r[0],
+               (int)r[1], (int)r[2], (int)r[3], (int)r[4], (int)r[5], (int)r[6], (int)r[7], (int)r[8]);
+      at = put(out, at, cap, row, sizeof row);
+    }
     // HID devices: status (1 started, 2 refused) / started / sent / refused / dropped (no event driver yet) / last result, for the
     // accelerometer and the device orientation device; then the orientation state (bit index, changes, sink calls, ms of last change).
     const volatile uint32_t *ha = &native_accel_hid ? native_accel_hid : NULL, *ho = &native_orient_hid ? native_orient_hid : NULL;
@@ -1893,6 +1921,26 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     if (&t970_sensors_text && t970_sensors_text[0]) {
       snprintf(row, sizeof row, "[sensors] %.95s", t970_sensors_text);
       at = put(out, at, cap, row, sizeof row);
+    }
+    if (&t970_sensors_pins && t970_sensors_pins[0]) {
+      const volatile uint32_t *q = t970_sensors_pins;
+      snprintf(row, sizeof row, "[sensors start] suid %u config %u sample %u crash %u ms, watched %u | screen turned %d", q[0], q[1], q[2], q[3], q[4],
+               &native_t970_turned ? native_t970_turned : -9);
+      at = put(out, at, cap, row, sizeof row);
+      static const unsigned gpio[3] = {123, 137, 134};
+      for (unsigned i = 0; i < 3; ++i, q += 6) {
+        snprintf(row, sizeof row, "[sensors pin %u] ctl %x>%x intr %x>%x high %u edges %u", gpio[i], q[5], q[7], q[6], q[8], q[9], q[10]);
+        at = put(out, at, cap, row, sizeof row);
+      }
+      for (unsigned i = 0; i < t970_sensors_event_count && i < 16; ++i) {
+        const volatile uint32_t *e = t970_sensors_events[i];
+        snprintf(row, sizeof row, "[sensors event] %u ms id %u len %u %08x", e[0], e[1] >> 16, e[1] & 0xffff, e[2]);
+        at = put(out, at, cap, row, sizeof row);
+      }
+      if (t970_sensors_crash[0]) {
+        snprintf(row, sizeof row, "[sensors crash] %.170s", t970_sensors_crash);
+        at = put(out, at, cap, row, sizeof row);
+      }
     }
   }
   if (&t970_haptics && t970_haptics[0]) {
@@ -2108,6 +2156,18 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       at = put(out, at, cap, row, sizeof row);
     }
   }
+  // The last three GPU page faults (layout: NativeAdrenoSubmit.cpp, native_t970_fault_dump).
+  for (unsigned i = 0; &native_t970_fault_dump && i < 3; ++i) {
+    static const struct {const char *name; unsigned first, count;} parts[] = {{"state", 1, 14}, {"maps", 15, 7}, {"ib1", 22, 17}, {"ib2", 39, 17}, {"at", 56, 8}};
+    if (!native_t970_fault_dump[i][0]) continue;
+    for (unsigned p = 0; p < 5; ++p) {
+      char row[220];
+      int n = snprintf(row, sizeof row, "[gpu fault %u] %s", native_t970_fault_dump[i][0], parts[p].name);
+      for (unsigned k = 0; k < parts[p].count && n > 0 && (size_t)n < sizeof row; ++k)
+        n += snprintf(row + n, sizeof row - (size_t)n, " %x", native_t970_fault_dump[i][parts[p].first + k]);
+      at = put(out, at, cap, row, sizeof row);
+    }
+  }
   if (&native_gop_wait_stats && native_gop_wait_stats[0]) {
     char row[160];
     snprintf(row, sizeof row, "[scanout wait] calls=%llu timeouts=%llu asked=%llums last=%lluus min=%lluus max=%lluus mean=%lluus", native_gop_wait_stats[0],
@@ -2230,6 +2290,22 @@ static uint32_t copy_msgbuf(uint8_t *out) {
   return n;
 }
 
+/* The report also goes out over USB, so a crash can be read on the computer without starting Android.
+ * Each row starts with '~' to tell it from kernel messages; the pauses leave room for those. */
+static void stream_report(const char *text, size_t cap) {
+  if (!&qcom_usb_debug_write) return;
+  static char chunk[1024];
+  size_t used = 0;
+  bool row_start = true;
+  for (size_t i = 0; i < cap && text[i]; ++i) {
+    if (row_start) chunk[used++] = '~';
+    chunk[used++] = text[i];
+    row_start = text[i] == '\n';
+    if (used + 2 >= sizeof chunk) {qcom_usb_debug_write(chunk, used); used = 0; IOSleep(2);}
+  }
+  if (used) qcom_usb_debug_write(chunk, used);
+}
+
 static void writer(void *arg, wait_result_t result) {
   (void)arg; (void)result;
   thread_set_thread_name(current_thread(), "boot_log");
@@ -2344,6 +2420,7 @@ static void writer(void *arg, wait_result_t result) {
     // Text slot, then the message buffer, then the header that makes both visible.
     memset(boot_log_buffer, 0, LogSlotBlocks * LogBlock);
     compose((char *)boot_log_buffer, LogSlotBlocks * LogBlock, h.slots_written, now);
+    stream_report((const char *)boot_log_buffer, LogSlotBlocks * LogBlock);
     log_phase = 1;
     ok &= native_ufs_log_write(LogSlotFirst + (uint64_t)(h.slots_written % slot_count) * LogSlotBlocks, LogSlotBlocks, boot_log_buffer);
     log_phase = 2;

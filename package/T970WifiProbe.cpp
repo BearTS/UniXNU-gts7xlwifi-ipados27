@@ -26,11 +26,6 @@
 #include "MhiBoot.h"
 #include "MhiBoot.inc"
 
-#ifdef T970_IPADOS27   // xnu-12377 renamed it
-extern "C" int boot_cpu_id;
-#define master_cpu boot_cpu_id
-#endif
-
 extern "C" int t970_rpmh_write(const char *name, uint32_t word, uint32_t value) __attribute__((weak_import));
 
 extern "C" {
@@ -1057,16 +1052,4 @@ extern "C" void alioth_pcie_init(void) {
     thread_t thread = nullptr;
     if (kernel_thread_start(wifiThread, reinterpret_cast<void *>(uintptr_t(stage)), &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else t970_wifi_stats[0] = -7;
-}
-
-// iPadOS 27 stage 1 has no LegacyDisplayProbe to start the board workers, so SourceStorage.cpp calls this once with the log writer.
-// The touch worker maps the RPMh windows the USB retry votes through; without t970-qud-retry=1 (the emulator) nothing here touches hardware.
-bool touchProbeStart(void) __attribute__((weak_import));
-extern "C" void t970_board_start27(void) {
-    static bool started;
-    unsigned retry = 0;
-    if (started || !PE_parse_boot_argn("t970-qud-retry", &retry, sizeof retry) || retry != 1) return;
-    started = true;
-    if (&touchProbeStart) touchProbeStart();
-    alioth_pcie_init();
 }

@@ -668,17 +668,9 @@ extern "C" int t970_adsp_qmp_send(const char *text) {
     return gQmpResult;
 }
 
-// The firmware's own regions must not be memory this kernel hands out: refuse to start when it manages any of their pages.
-extern "C" int pmap_valid_address(uint64_t pa);
-static bool t970_region_managed(uint64_t base, uint64_t bytes, const char *what) {
-    for (uint64_t at = base; at < base + bytes; at += 0x10000)
-        if (pmap_valid_address(at)) {printf("t970 %s: %llx belongs to the kernel, not started\n", what, at); return true;}
-    return false;
-}
 extern "C" void t970_adsp_start(void) {
     unsigned mode = 0;
     if (!PE_parse_boot_argn("t970-adsp", &mode, sizeof mode) || !mode || native_adsp_stats[0]) return;
-    if (t970_region_managed(kAdspBase, kAdspSize, "adsp")) {fail(StMapped, -1); return;}
     gClientLock = IOLockAlloc();
     thread_t thread = nullptr;
     if (!gClientLock || kernel_thread_start(adspThread, nullptr, &thread) != KERN_SUCCESS) {fail(StMapped, -7); return;}

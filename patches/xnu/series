@@ -1,5 +1,4 @@
 # Board patch paths, one per line in application order.
-t970-ufs-data-mount.patch
 t970-dram-extend.patch
 t970-dram-holes.patch
 t970-gpu-addon-embedded.patch
@@ -17,3 +16,4 @@ t970-wifi-service-mount.patch
 t970-union-ro-create.patch
 t970-memory-outside.patch
 t970-union-statfs-fsid.patch
+t970-icon-memory.patch

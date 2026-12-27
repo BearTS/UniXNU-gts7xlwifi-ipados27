@@ -56,14 +56,15 @@ def main():
     recipe = tree / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json"
     record = json.loads(recipe.read_text().strip().rstrip(","))
     kit = tree / "kits/VerifiedRoot"
-    anchor = policies / "os/trusted-key.bin"
+    anchor = policies / "OS/trusted-key.bin"
     key = anchor.read_bytes()
-    if len(key) != 395 or key != (policies / "systemos/trusted-key.bin").read_bytes():
+    if len(key) != 395 or key != (policies / "SystemOS/trusted-key.bin").read_bytes():
         raise ValueError("Both policies must use the same complete public anchor")
 
     manifests = []
     for component in ("os", "systemos"):
-        path = policies / component / "manifest.bin"
+        # Only the signed header goes into the kernel; the hash table is the "<window>.vroot" object of the root image.
+        path = policies / {"os": "OS", "systemos": "SystemOS"}[component] / "manifest.header.bin"
         with path.open("rb") as stream:
             header = stream.read(160)
 
@@ -72,7 +73,7 @@ def main():
             raise ValueError("Missing signed policy header: " + component)
 
         image_bytes, block_count = struct.unpack_from("<QQ", header, 24)
-        if size != 544 + block_count * 32:
+        if size != 544:
             raise ValueError("Incomplete signed policy: " + component)
 
         manifests.append({"component": component, "path": path, "bytes": size,

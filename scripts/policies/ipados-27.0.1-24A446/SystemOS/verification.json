@@ -4,7 +4,7 @@
   "image_sha256": "d5b4873d35c85f96eaafaa31c59602b485afe33b5067eff1af67ba31204cdb4a",
   "volume_uuid": "F914C62A-AD00-47C6-8281-5746291C339A",
   "generation": 1,
-  "trusted_key_sha256": "c83095fe314a04d2a7ce4ace5c834962bd0f236020bd3f7b57bcbebf936e1905",
+  "trusted_key_sha256": "7031aab8f5db12969700d0d2cef064a51d2c2c0c206cf225bc026ce9b15742b5",
   "real_c_signature_and_block_verification": true,
   "original_image_modified": false,
   "host_only": true,

@@ -364,7 +364,9 @@ bool touchProbeStart(void) {
     static bool started;
     if(started)return true;
     uint64_t f;__asm__ volatile("mrs %0,cntfrq_el0":"=r"(f));frequency=f;
-    unsigned x=1;if(PE_parse_boot_argn("t970-touch-xform",&x,sizeof x))gXform=x&7;
+    // A turned screen (t970-rot) is portrait like the sensor, so nothing is swapped.
+    unsigned turned=0,x=PE_parse_boot_argn("t970-rot",&turned,sizeof turned)&&turned?0:1;
+    PE_parse_boot_argn("t970-touch-xform",&x,sizeof x);gXform=x&7;
     stage("probe",x,0);
     thread_t thread=nullptr;
     if(kernel_thread_start(worker,nullptr,&thread)!=KERN_SUCCESS){native_touch_fail_step=9;return false;}

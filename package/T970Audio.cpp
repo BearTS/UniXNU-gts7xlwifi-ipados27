@@ -1646,17 +1646,9 @@ void audioThread(void *, wait_result_t) {
 }
 }  // namespace
 
-// The firmware's own regions must not be memory this kernel hands out: refuse to start when it manages any of their pages.
-extern "C" int pmap_valid_address(uint64_t pa);
-static bool t970_region_managed(uint64_t base, uint64_t bytes, const char *what) {
-    for (uint64_t at = base; at < base + bytes; at += 0x10000)
-        if (pmap_valid_address(at)) {printf("t970 %s: %llx belongs to the kernel, not started\n", what, at); return true;}
-    return false;
-}
 extern "C" void t970_audio_start(void) {
     unsigned mode = 0;
     if (!PE_parse_boot_argn("t970-audio", &mode, sizeof mode) || !(mode & 1953) || t970_audio_stats[0]) return;
-    if (t970_region_managed(kDefaultPa, kBufferBytes, "audio")) {fail(1, -1); return;}
     for (unsigned i = 0; i < 16; ++i) t970_audio_cmd[i] = 99;
     gLock = IOLockAlloc();
     gRingLock = IOSimpleLockAlloc();

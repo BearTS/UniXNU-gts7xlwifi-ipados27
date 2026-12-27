@@ -1,0 +1,22 @@
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -3249,6 +3249,19 @@
+ 		inactive_limit = default_inactive_limit;
+ 	}
+ 
++	/*
++	 * gts7xlwifi: these two draw with the GPU and need 66 to 113 MB here, over Apple's 15 MB.
++	 * Killing the icon service leaves the Home Screen waiting for icons.
++	 */
++	if (!strcmp(p->p_name, "iconservicesagent") || !strcmp(p->p_name, "com.apple.MapKit.SnapshotService")) {
++		if (active_limit > 0 && active_limit < 256) {
++			active_limit = 256;
++		}
++		if (inactive_limit > 0 && inactive_limit < 256) {
++			inactive_limit = 256;
++		}
++	}
++
+ #if DEVELOPMENT || DEBUG
+ 	if (p->p_memlimit_increase) {
+ 		/* Apply memlimit increase (for testing with overlay roots) */

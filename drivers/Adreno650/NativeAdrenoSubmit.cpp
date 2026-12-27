@@ -195,6 +195,8 @@ IOReturn NativeAdrenoSubmit::setTableSwitching(unsigned mode,IOReturn (*write)(v
 }
 /* gts7xlwifi gpufault6: [0] stalls whose bus drain was skipped because the GPU was busy, [1] the latest such fence. */
 extern "C" {volatile uint32_t native_t970_drain_skipped[2];}
+/* Stalls left alone because the GPU was still working: [0] count, [1] the last fence. */
+extern "C" {volatile uint32_t native_t970_kick_skipped[2];}
 /* gts7xlwifi gpufault2: [0] table switches that found the GPU still busy after 2 s and answered kIOReturnBusy. */
 extern "C" {volatile uint32_t native_t970_usevm_busy[2];}
 /* Makes vm the table the GPU runs for the next submission. Mode 1: once every earlier job has finished, the CPU writes TTBR0 (the bank
@@ -735,7 +737,10 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
     static int unstick=-1;
     if(unstick<0) {unsigned value=1;PE_parse_boot_argn("t970-gpu-unstick",&value,sizeof value);unstick=value?1:0;}
     const bool act=unstick!=0;
-    if(act && now && stage_due(stall_stage,0,pending,50000)) {
+    /* A long job is not a stall: dropping translations under a working GPU came right before the silent bus-error resets. */
+    if(act && now && stage_due(stall_stage,0,pending,50000) && stalled->gpuBusy()) {
+        if(native_t970_kick_skipped[1]!=stall_fence) {native_t970_kick_skipped[0]=native_t970_kick_skipped[0]+1;native_t970_kick_skipped[1]=stall_fence;}
+    } else if(act && now && stage_due(stall_stage,0,pending,50000)) {
         native_adreno_unstick[0]=native_adreno_unstick[0]+1;native_adreno_unstick[1]=stall_fence;stall_stage=1;
         const uint32_t r0=stalled->readPointer(),w0=stalled->writePointer()&0xffff;
         (void)vm_->invalidateTlb();(void)stalled->kick();

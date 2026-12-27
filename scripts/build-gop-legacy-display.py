@@ -544,7 +544,7 @@ for service_name in ('BacklightProbe', 'ButtonProbe', 'T970FtsTouch', 'T970WifiP
 # UniXNU-sheng's C sources compiled with the kernel's C recipe, as sheng's own display recipe does.
 _adsp_kit = sorted(ROOT.glob('kits/*/T970Adsp.cpp'))[0].parent
 _c_record = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json').read_text().strip().rstrip(','))
-for _name in ('QcomMdt', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp', 'QcomRpmh', 'T970Apr', 'T970Ssc'):
+for _name in ('QcomMdt', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp', 'QcomRpmh', 'T970Apr', 'T970Ssc', 'T970RpcFs'):
     _src, _obj, _cmd, _a, _j = _adsp_kit / (_name + '.c'), OUT / (_name + '.o'), [], _c_record['arguments'], 0
     while _j < len(_a):
         _v = _a[_j]

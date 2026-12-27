@@ -74,6 +74,8 @@ extern "C" {volatile uint32_t native_t970_swapfmt[5];}
 // Where a frame's time goes with direct scanout: [0] frames, [1] us from the last retired swap to the next one's arrival (the compositor's
 // own work), [2] the longest, [3] arrivals over 33 ms (idle screen or a very slow frame, not in [1]).
 extern "C" {volatile uint32_t native_t970_frame[4];}
+// flip-early=1: [0] frames released at the flip, [1] frames drawn into a buffer that had just been on screen, [2] 1 once that turned it off.
+extern "C" {volatile uint32_t native_t970_early[3];}
 extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired) __attribute__((weak_import));
 extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) __attribute__((weak_import));
 // The swap lifecycle: native_legacy_ring holds the newest native_legacy_ring_cap events (allocated at start: a static array of this size no longer fits the kernel's data segment), {[0] microseconds since boot (64 bit), [1] event << 56 | slot + 1 << 48 |
@@ -319,6 +321,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     IOTimerEventSource *fenceTimer=nullptr;
     bool directOn=false,directBoot=true;
     uint64_t directRetired=0;
+    // Early release state; no initializers, IOKit zeroes the object.
+    bool latchEarly;
+    int earlyOldSlot;
+    uint64_t earlyAt;
     /* gts7xlwifi: sheng's pipes (VIG 0x4000/0x6000), CTL flush (0x15018) and boot scanout (0xb8000000, stride 0x2fa0) are SM8550
      * values. On this SM8250 they are read from the controller at start: the live pipes are the source pipes whose SRC0_ADDR points
      * into the boot memory (alioth's DpuProbe found its one at 0x4000 with src0 0x9c000000; this panel is split over two DSI links,
@@ -469,19 +475,41 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // A provider's failed query is not completion. Poll without blocking the display work loop;
     // a slow GPU leaves the previous frame on screen until completion or family cancellation.
     bool traceGpuComplete=false;
+    // Remember which GPU work the next frame needs when it arrives, not later when newer work would be waited for too.
+    void captureNextFence() {
+        const OriginalLegacySwapRequest *next=pendingSwapRequest();
+        if(!next || fenceFor==next || !isValidated(next) || !&native_adreno_fences)return;
+        uint32_t submitted=0,retired=0;
+        if(!native_adreno_fences(&submitted,&retired))return;
+        noteArrival();
+        fenceFor=next;fenceTarget=submitted;fenceSince=0;fenceCaptured=true;fenceSlow=false;
+    }
+    bool earlyWanted() const {
+        static int wanted=-1;
+        if(wanted<0){unsigned v=0;PE_parse_boot_argn("flip-early",&v,sizeof v);wanted=v==1;}
+        return wanted && !native_t970_early[2];
+    }
+    // Releasing early is only safe while the compositor does not draw into the buffer that is still on screen.
+    void checkOverlap(int slot) {
+        if(!earlyAt || slot!=earlyOldSlot)return;
+        uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-earlyAt,&ns);
+        if(ns>33000000ull)return;
+        native_t970_early[1]=native_t970_early[1]+1;
+        if(native_t970_early[1]>=8)native_t970_early[2]=1;
+    }
+    void noteArrival() {
+        if(!directRetired)return;
+        uint64_t gap=0;absolutetime_to_nanoseconds(mach_absolute_time()-directRetired,&gap);
+        const uint32_t us=uint32_t(gap/1000);directRetired=0;
+        if(us>33333){native_t970_frame[3]=native_t970_frame[3]+1;return;}
+        native_t970_frame[0]=native_t970_frame[0]+1;native_t970_frame[1]=native_t970_frame[1]+us;
+        if(us>native_t970_frame[2])native_t970_frame[2]=us;
+    }
     bool gpuWrote(const OriginalLegacySwapRequest *request) {
         traceGpuComplete=false;
         if(fenceFor!=request) {
             fenceFor=request;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;
-            if(directRetired) {
-                uint64_t gap=0;absolutetime_to_nanoseconds(mach_absolute_time()-directRetired,&gap);
-                const uint32_t us=uint32_t(gap/1000);directRetired=0;
-                if(us>33333)native_t970_frame[3]=native_t970_frame[3]+1;
-                else {
-                    native_t970_frame[0]=native_t970_frame[0]+1;native_t970_frame[1]=native_t970_frame[1]+us;
-                    if(us>native_t970_frame[2])native_t970_frame[2]=us;
-                }
-            }
+            noteArrival();
         }
         uint32_t submitted=0,retired=0,detail[3]={0,0,4};
         // Preserve the CPU-only backend when no GPU fence interface is linked.
@@ -523,14 +551,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void latchTick() {
         if(!latchRequest)return;
         uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-latchStart,&ns);
-        gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),mdp[ctlFlush/4],ns,shownSlot,pendingSlot);
+        // An early-released request may be freed already: use its address only as "a flip is pending".
+        const OriginalLegacySwapRequest *live=latchEarly?nullptr:latchRequest;
+        gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(live),mdp[ctlFlush/4],ns,shownSlot,pendingSlot);
         if((mdp[ctlFlush/4]&flushMask) && ns<50000000ull){latchTimer->setTimeoutUS(500);return;}
         if(ns>=50000000ull)native_legacy_direct[3]=native_legacy_direct[3]+1;
         const uint32_t us=uint32_t(ns/1000);
         if(us>native_legacy_direct[4])native_legacy_direct[4]=us;
         native_legacy_direct[5]=native_legacy_direct[5]+us;
         shownSlot=pendingSlot;pendingSlot=-1;
-        stat(10);note(5,shownSlot,latchRequest);
+        stat(10);note(5,shownSlot,live);
+        if(latchEarly) {latchEarly=false;latchRequest=nullptr;transferred=false;kickSwapQueue();return;}
         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
         directRetired=mach_absolute_time();
         finishTransfer(request,true);
@@ -598,7 +629,7 @@ public:
     void stop(IOService *provider) override {
         stopVsync();
         transferred=false;for(auto &entry: validated)entry=nullptr;gpuRequest=nullptr;gpuRetired=false;
-        directToBoot();latchRequest=nullptr;pendingSlot=-1;
+        directToBoot();latchRequest=nullptr;latchEarly=false;pendingSlot=-1;
         if(fenceTimer){fenceTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}
         if(latchTimer){latchTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(latchTimer);OSSafeReleaseNULL(latchTimer);}
         directOn=false;
@@ -726,7 +757,7 @@ public:
         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
         stat(1);
         if(enabled!=1 || !logicalPM || !bootMapping || !primary){stat(3);return;}
-        if(transferred){stat(2);return;}
+        if(transferred){stat(2);if(latchEarly)captureNextFence();return;}
         const OriginalLegacySwapRequest *request=pendingSwapRequest();
         if(!request || !isValidated(request)){stat(4);return;}
         // This bounded first-frame transfer preserves the original queue's
@@ -807,12 +838,19 @@ public:
             if(!gpuWrote(request)) {transferred=true;return;}
             const int slot=directSlot(surface,memory);
             if(slot>=0) {
-                native_legacy_swap_stage(1);
+                native_legacy_swap_stage(1);checkOverlap(slot);
                 flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;
                 native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
                 stat(9);note(4,slot,request);noteFlipDelay(request);
                 shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;
                 latchStart=mach_absolute_time();latchTimer->setTimeoutUS(500);
+                // Let the compositor start the next frame now; that frame still waits here until this one is on screen.
+                if(earlyWanted() && shownSlot!=slot) {
+                    latchEarly=true;earlyOldSlot=shownSlot;earlyAt=latchStart;
+                    if(retireSwap(request,true)) {
+                        native_t970_early[0]=native_t970_early[0]+1;directRetired=latchStart;captureNextFence();
+                    } else latchEarly=false;
+                }
                 return;
             }
             native_legacy_direct[7]=native_legacy_direct[7]+1;
@@ -1090,7 +1128,18 @@ public:
             if(!consoleReleased){consoleReleased=true;PE_initialize_console(nullptr,kPEDisableScreen);}
 #endif
             addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}
-        else removeValidated(request);
+        else {
+            removeValidated(request);
+            // What a refused frame asked for: a rotated panel may send other rectangles or option words.
+            static unsigned refusals;
+            if(request && refusals<24) {
+                ++refusals;uint32_t a[4]={},b[4]={};memcpy(a,bytes+kRequestRect0,sizeof(a));memcpy(b,bytes+kRequestRect1,sizeof(b));
+                IOLog("T970 swap refused: reason %u masks %x %x %x rect0 %u,%u,%u,%u rect1 %u,%u,%u,%u options %x %x %x dims %ux%u surface %llux%llu\n",
+                    reason,word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8),a[0],a[1],a[2],a[3],b[0],b[1],b[2],b[3],
+                    word(kRequestOptions),word(kRequestOptions+4),word(kRequestOptions+8),word(kRequestDims),word(kRequestDims+4),
+                    surface?(unsigned long long)native_legacy_surface_width(surface):0,surface?(unsigned long long)native_legacy_surface_height(surface):0);
+            }
+        }
         native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;
     }
     // The original slot-188 caller passes a uint32_t output and consumes an

@@ -32,7 +32,14 @@ static const char lite_jobs[]=
   "com.apple.fairplayd.A2,com.apple.passd,com.apple.mobile.obliteration,"
  // run6 (kernel38, 10 minutes): aonsensed (always-on sensors, absent here) was launched 52 times and fskitd 49 times, with a crash report each.
  "com.apple.aonsensed,com.apple.filesystems.fskitd";
-static char policy[2048],jobs[200];
+// lite=2 also turns off the Apple Intelligence and Siri suggestion services (about 45 s of CPU in the first minutes) and crash reports:
+// the kernel log already says what crashed, and a service that keeps crashing cost a third of a core in reports alone.
+static const char lite2_jobs[]=
+ "com.apple.intelligenceflowd,com.apple.intelligencecontextd,com.apple.generativeexperiencesd,com.apple.modelcatalogd,"
+ "com.apple.siriinferenced,com.apple.suggestd,com.apple.momentsd,com.apple.ReportCrash";
+// lite=3 also turns off Shortcuts, whose background runner used 90 s of CPU after every start.
+static const char lite3_jobs[]="com.apple.siriactionsd";
+static char policy[4096],jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
 
 // setup=1 or data-reset=2 (the install entry's "show Hello" choice): remove Setup's completion flags once, so this boot shows the Hello page.
@@ -116,7 +123,7 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  t970_motion_log_status = t970_motion_debug_log(p, scratch);
  PE_parse_boot_argn("disable-watchdogd",&enabled,sizeof(enabled));
  if(!PE_parse_boot_argn("disable-jobs",jobs,sizeof(jobs)))jobs[0]=0;jobs[sizeof(jobs)-1]=0;
- int lite=0;PE_parse_boot_argn("lite",&lite,sizeof(lite));if(lite!=1)lite=0;
+ int lite=0;PE_parse_boot_argn("lite",&lite,sizeof(lite));if(lite<1 || lite>3)lite=0;
  if(enabled!=1)enabled=0;
  for(const char *c=jobs;*c;++c)if(!((*c>='a'&&*c<='z')||(*c>='A'&&*c<='Z')||(*c>='0'&&*c<='9')||*c=='.'||*c=='-'||*c==','))return EINVAL;
  int setup=0,reset=0;
@@ -145,6 +152,8 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
   if((bluetooth&1) && !strncmp(c,keep_bluetoothd,sizeof(keep_bluetoothd)-1)){c+=sizeof(keep_bluetoothd)-1;continue;}
   if((error=append_job(&c)))return error;
  }
+ if(lite>=2)for(const char *c=lite2_jobs;*c;) {if((error=append_job(&c)))return error;}
+ if(lite>=3)for(const char *c=lite3_jobs;*c;) {if((error=append_job(&c)))return error;}
  for(const char *c=jobs;*c;) {if((error=append_job(&c)))return error;}
  strlcat(policy,policy_tail,sizeof(policy));
  const char *directory="/private/var/db/com.apple.xpc.launchd";

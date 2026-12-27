@@ -794,6 +794,101 @@ unsigned boot_kcpu_rows(char rows[][120],unsigned max) {
  }
  return n;
 }
+// CPU use since the last log round: the busiest processes in ms with their memory in MiB, then the busiest threads of the top ones.
+// Called by the log writer only.
+extern uint64_t get_task_phys_footprint(task_t);
+#define CR_PROCS 512
+#define CR_THREADS 1024
+#define CR_TOP 8
+#define CR_DEEP 3
+struct cr_seen {uint64_t id,time;uint32_t scan;};
+struct cr_top {task_t task;int pid;uint64_t used;char name[24];};
+static struct cr_seen *cr_procs,*cr_threads;
+static struct cr_top cr_top[CR_TOP];
+static uint32_t cr_scan;
+static uint64_t cr_total;
+// Time used since the previous scan; 0 for one that scan did not see.
+static uint64_t cr_delta(struct cr_seen *table,unsigned size,uint64_t id,uint64_t now) {
+ struct cr_seen *spare=NULL;
+ for(unsigned k=0;k<16;++k) {
+  struct cr_seen *at=&table[(id+k)&(size-1)];
+  if(at->id==id && at->scan) {
+   const uint64_t used=at->scan+1==cr_scan && now>at->time?now-at->time:0;
+   at->time=now;at->scan=cr_scan;return used;
+  }
+  if(!spare && (!at->scan || cr_scan-at->scan>1))spare=at;
+ }
+ if(spare){spare->id=id;spare->time=now;spare->scan=cr_scan;}
+ return 0;
+}
+static int cr_one(proc_t p,void *arg) {
+ (void)arg;
+ task_t task=proc_task(p);
+ if(!task || task==kernel_task)return 0;
+ const struct recount_times_mach t=recount_task_times(task);
+ const uint64_t used=cr_delta(cr_procs,CR_PROCS,(uint64_t)proc_pid(p)+1,t.rtm_user+t.rtm_system);
+ cr_total+=used;
+ for(unsigned k=0;used && k<CR_TOP;++k) {
+  if(cr_top[k].task && cr_top[k].used>=used)continue;
+  if(cr_top[CR_TOP-1].task)task_deallocate(cr_top[CR_TOP-1].task);
+  for(unsigned m=CR_TOP-1;m>k;--m)cr_top[m]=cr_top[m-1];
+  task_reference(task);cr_top[k].task=task;cr_top[k].pid=proc_pid(p);cr_top[k].used=used;
+  strlcpy(cr_top[k].name,proc_best_name(p),sizeof(cr_top[k].name));
+  break;
+ }
+ return 0;
+}
+static uint64_t cr_threads_row(task_t task,const char *name,char *row,unsigned size) {
+ struct {uint64_t used,tid;char name[24];} top[5];
+ uint64_t total=0;unsigned visited=0;thread_t thread;
+ memset(top,0,sizeof(top));row[0]=0;
+ if(!task_lock_try(task))return 0;
+ queue_iterate(&task->threads,thread,thread_t,task_threads) {
+  if(++visited>1000)break;
+  if(thread->state&TH_IDLE)continue;
+  const uint64_t used=cr_delta(cr_threads,CR_THREADS,thread->thread_id,recount_thread_time_mach(thread));
+  total+=used;
+  for(unsigned k=0;used && k<5;++k) {
+   if(top[k].used>=used)continue;
+   for(unsigned m=4;m>k;--m)top[m]=top[m-1];
+   char full[64];full[0]=0;thread_get_thread_name(thread,full);full[sizeof(full)-1]=0;
+   top[k].used=used;top[k].tid=thread->thread_id;strlcpy(top[k].name,full,sizeof(top[k].name));
+   break;
+  }
+ }
+ task_unlock(task);
+ int at=snprintf(row,size,"[cpu threads] %s:",name);
+ for(unsigned k=0;k<5 && top[k].used && at>0 && at<(int)size;++k)
+  at+=top[k].name[0]?snprintf(row+at,size-at," %s %u",top[k].name,cs_us(top[k].used)/1000):
+   snprintf(row+at,size-at," t%llx %u",(unsigned long long)top[k].tid,cs_us(top[k].used)/1000);
+ return total;
+}
+unsigned boot_cpu_rows(char rows[][300],unsigned max) {
+ static uint64_t last;
+ if(max<2+CR_DEEP)return 0;
+ if(!cr_procs) {
+  cr_threads=(struct cr_seen *)IOMallocAligned(sizeof(struct cr_seen)*CR_THREADS,4096);
+  if(!cr_threads)return 0;
+  memset(cr_threads,0,sizeof(struct cr_seen)*CR_THREADS);
+  struct cr_seen *procs=(struct cr_seen *)IOMallocAligned(sizeof(struct cr_seen)*CR_PROCS,4096);
+  if(!procs)return 0;
+  memset(procs,0,sizeof(struct cr_seen)*CR_PROCS);cr_procs=procs;
+ }
+ const uint64_t now=mach_absolute_time();const uint32_t span=cs_us(now-last)/1000;last=now;
+ ++cr_scan;cr_total=0;memset(cr_top,0,sizeof(cr_top));
+ proc_iterate((1U<<0)|(1U<<2),cr_one,NULL,NULL,NULL);
+ const uint64_t kernel=cr_threads_row(kernel_task,"kernel",rows[1],300);
+ unsigned n=2;
+ int at=snprintf(rows[0],300,"[cpu] in %u ms: apps %u kernel %u |",span,cs_us(cr_total)/1000,cs_us(kernel)/1000);
+ for(unsigned k=0;k<CR_TOP;++k) {
+  if(!cr_top[k].task)continue;
+  if(at>0 && at<300)at+=snprintf(rows[0]+at,300-at," %s:%d %u/%uM",cr_top[k].name,cr_top[k].pid,cs_us(cr_top[k].used)/1000,
+                                (unsigned)(get_task_phys_footprint(cr_top[k].task)>>20));
+  if(k<CR_DEEP){(void)cr_threads_row(cr_top[k].task,cr_top[k].name,rows[n],300);if(rows[n][0])++n;}
+  task_deallocate(cr_top[k].task);cr_top[k].task=NULL;
+ }
+ return n;
+}
 static void cs_ptime_pass(void) {
  cs_ptime_now=mach_absolute_time();
  proc_iterate((1U<<0)|(1U<<2),cs_ptime_one,NULL,NULL,NULL);

@@ -1480,7 +1480,10 @@ bool metal() {
     IOService *accelerator = native_adreno_accelerator_allocate();
     if (!accelerator) return stop(kIOReturnNoMemory);
     if (!accelerator->init()) {accelerator->release(); return stop(kIOReturnError);}
-    accelerator->setProperty("MetalPluginName", "NativeAdrenoMetal");
+    // t970-nm=1 picks the native Metal driver for this boot; both drivers are in the package and share the class name.
+    unsigned nativeMetal = 0;
+    PE_parse_boot_argn("t970-nm", &nativeMetal, sizeof nativeMetal);
+    accelerator->setProperty("MetalPluginName", nativeMetal == 1 ? "NativeMetalDirect" : "NativeAdrenoMetal");
     // main2a: MobileNotes (PencilKit) is in neither list, so its GPU open was refused ("Sandbox: MobileNotes deny(1) iokit-open-user-client
     // AGXDeviceUserClient") and the main userspace handed PencilKit a nil paint_kernel: Metal's setComputeFunction: validation aborted it.
     accelerator->setProperty("NativeSandboxGrantProcess", "backboardd,iconservicesagent,Preferences,CollectionsPoster,MobileNotes");

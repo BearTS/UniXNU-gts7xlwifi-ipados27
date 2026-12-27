@@ -40,9 +40,9 @@ MSG_FIRST, MSG_BLOCKS = 1, 32
 SLOT_FIRST, SLOT_BLOCKS = 33, 16
 MAGIC = b'SHLOG001'
 # dd counts from the start of the partition; the header records the absolute LBA (board.toml [userdata]).
-DEFAULT_FIRST_LBA = 18635520
+DEFAULT_FIRST_LBA = 13621760
 DEFAULT_COUNT = 8192
-DEFAULT_SKIP = 31218431 + 1 - 18635520 - DEFAULT_COUNT
+DEFAULT_SKIP = 31218431 + 1 - 13621760 - DEFAULT_COUNT
 
 
 def read_via_adb(serial, skip, count, path):

@@ -80,3 +80,6 @@ t970-crash-where.patch
 
 # The screen may go off, the system stays awake
 t970-no-system-sleep.patch
+
+# The icon and map picture services get enough memory to draw
+t970-icon-memory.patch

@@ -4,15 +4,8 @@
 // assembled by scripts/build-adreno650.py with T970_GPU_ADDON set to the addon's path.
 	// __DATA, not __DATA_CONST: __DATA_CONST lies before __TEXT_EXEC, and 13 MiB there put the kernel code out of BL range
 	// (+/-128 MiB) of the prelinked kexts below it (v41 link: arm64_b26 fixup out of range).
-#ifdef T970_IPADOS27
-	// iPadOS 27: the native __DATA has to fit a 2 MB hole of Apple's collection. __BOOTDATA is placed on its own; the kernel keeps
-	// this tail of it (patches/xnu-12377/t970-bootdata-keep-addon.patch).
-	.section __BOOTDATA,__t970_addon
-	.p2align 14
-#else
 	.section __DATA,__t970_gpu_addon
 	.p2align 3
-#endif
 	.globl _t970_gpu_addon_data
 _t970_gpu_addon_data:
 	.incbin T970_GPU_ADDON

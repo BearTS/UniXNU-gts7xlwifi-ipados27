@@ -114,7 +114,7 @@
 +	 * stock cache is used for that one boot. Stage 6 = deferred (status = files written). */
 +	uint32_t wifi_service = 0;
 +	if (PE_parse_boot_argn("t970-wifi-svc", &wifi_service, sizeof(wifi_service)) && (wifi_service & 1)) {
-+		if (t970_wifi_xpc_written && !(wifi_service & 4)) {   /* bit 2: Data is a RAM disk, rewritten every boot */
++		if (t970_wifi_xpc_written) {
 +			native_gpu_addon5_stage = 6;
 +			native_gpu_addon5_status = t970_wifi_xpc_written;
 +			printf("t970 wifi: wifi-xpc written this boot (%d files): launchd cache mount deferred to the next boot\n", t970_wifi_xpc_written);

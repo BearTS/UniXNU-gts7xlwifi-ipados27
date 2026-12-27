@@ -39,8 +39,6 @@ extern "C" {
 #include <sys/systm.h>
 #include <stdarg.h>
 #include "nw_abi.h"
-#include "WifiScan.h"
-#include "WifiScanResult.h"
 #include "nw_control_endpoint.h"
 
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
@@ -80,16 +78,17 @@ enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAs
 struct assoc_event27 {
   uint8_t attempts[10][52];
   uint32_t reserved[2], reason, result, has_result;
-  uint8_t join_addr[6], join_pad[2];
 };
-struct bssid_changed_event { uint32_t reserved[6], reason; };   // 28 bytes; reason 2 = link down, 3 = link up by a join (UniXNU-sheng)
-static_assert(sizeof(bssid_changed_event) == 28, "bssid changed event");
-static_assert(sizeof(assoc_event27) == 548 && __builtin_offsetof(assoc_event27, result) == 0x214 &&
+static_assert(sizeof(assoc_event27) == 540 && __builtin_offsetof(assoc_event27, result) == 0x214 &&
               __builtin_offsetof(assoc_event27, has_result) == 0x218, "24A446 association event");
 
-using channel = sheng_wifi_channel;
+struct channel { uint32_t version, channel, flags; };
 struct channels_list { uint32_t version, count; channel list[401]; uint32_t unused; };           // 4824 bytes
-using scan_result = sheng_wifi_scan_result;   // iPadOS 27: 0x8e8 bytes (kernel38 on the tablet: 24A446 asks with 2280; the 1164-byte record of 17 left the list empty)
+struct scan_result {                                                                              // 1164 bytes
+  uint32_t version; channel ch; uint16_t noise_known; int16_t noise, snr, rssi; uint16_t beacon_interval, capability; uint8_t bssid[6];
+  uint8_t rate_count, unused0; uint32_t rates[15]; uint8_t ssid_length, ssid[32], unused1[3]; uint32_t age_ms; uint8_t flags, unused2;
+  uint16_t elements_length; uint8_t elements[1024];
+};
 struct assoc_parameters {
   uint32_t ssid_length; uint8_t ssid[32]; uint8_t bssid[6], unused[2];
   uint32_t key_version, key_length, key_cipher; uint16_t key_flags, key_index; uint8_t key[64];
@@ -112,7 +111,7 @@ struct assoc_request17 {                                                        
   assoc_parameters network; uint8_t rest[0x358 - 0x88];
 };
 struct link_event { uint8_t down, unused0[3]; int32_t rssi; uint16_t snr, noise; uint8_t unused1[4]; uint8_t involuntary, unused2[3]; uint32_t reason, subreason; uint8_t unused3[4]; };
-static_assert(sizeof(scan_result) == SHENG_WIFI_SCAN_RESULT_BYTES && __builtin_offsetof(scan_result, ssid_length) == 0x60 && __builtin_offsetof(scan_result, age_ms) == 0x84 &&
+static_assert(sizeof(scan_result) == 1164 && __builtin_offsetof(scan_result, ssid_length) == 0x60 && __builtin_offsetof(scan_result, age_ms) == 0x84 &&
               __builtin_offsetof(scan_result, elements) == 0x8c, "scan result layout");
 static_assert(sizeof(assoc_parameters) == 0x7c && __builtin_offsetof(assoc_parameters, key) == 0x3c &&
               __builtin_offsetof(assoc_parameters, key_length) == 0x30 &&
@@ -187,13 +186,13 @@ void post_link_down(bool involuntary, int reason) {
   post_link(false);
   link_event ev{}; ev.down = 1; ev.involuntary = involuntary; ev.reason = static_cast<uint32_t>(reason);
   post_event(kEvLinkChanged, &ev, sizeof ev);
-  post_event(kEvSsidChanged, nullptr, 0); { bssid_changed_event b{}; b.reason = 2; post_event(kEvBssidChanged, &b, sizeof b); }
+  post_event(kEvSsidChanged, nullptr, 0); post_event(kEvBssidChanged, nullptr, 0);
 }
 void post_association_result() {
   if (gAssocModern) {
     assoc_event27 event{}; event.result = gAssocResult; event.has_result = 1;
     nw_wifi_status current; nw_wifi_status_get(&current);
-    memcpy(event.attempts[0], current.bssid, 6); memcpy(event.join_addr, current.bssid, 6);
+    memcpy(event.attempts[0], current.bssid, 6);
     post_event(kEvAssocDone, &event, sizeof event);
   } else post_event(kEvAssocDone, nullptr, 0);
 }
@@ -249,7 +248,7 @@ void on_connect_done(int result) {
   post_link(result == NW_RES_OK);
   if (pending) post_association_result();
   if (result == NW_RES_OK) {
-    post_event(kEvSsidChanged, nullptr, 0); { bssid_changed_event b{}; b.reason = 3; post_event(kEvBssidChanged, &b, sizeof b); }
+    post_event(kEvSsidChanged, nullptr, 0); post_event(kEvBssidChanged, nullptr, 0);
     nw_wifi_status st; nw_wifi_status_get(&st);
     link_event ev; memset(&ev, 0, sizeof ev); ev.rssi = st.signal_dbm; ev.noise = static_cast<uint16_t>(-95); ev.snr = st.signal_dbm > -95 ? st.signal_dbm + 95 : 0;
     gLinkSignalPosted = st.signal_dbm < 0;
@@ -475,11 +474,10 @@ void fill_channel(channel &c, uint32_t mhz) {
   c.version = 1;
   if (mhz >= 4900) { c.channel = (mhz - 5000) / 5; c.flags = 0x2 | 0x10; } else { c.channel = mhz == 2484 ? 14 : (mhz - 2407) / 5; c.flags = 0x2 | 0x8; }
 }
-void fill_result(scan_result &r, const nw_bss_info &b, uint32_t requestBytes) {
+void fill_result(scan_result &r, const nw_bss_info &b) {
   memset(&r, 0, sizeof r); r.version = 1; fill_channel(r.ch, b.freq_mhz); r.noise_known = 1; r.noise = -95; r.rssi = b.signal_dbm; r.snr = b.signal_dbm + 95;
   r.beacon_interval = b.beacon_int; r.capability = b.caps; memcpy(r.bssid, b.bssid, 6); r.ssid_length = b.ssid_len; memcpy(r.ssid, b.ssid, 32);
-  uint64_t now = 0; absolutetime_to_nanoseconds(mach_continuous_time(), &now);
-  sheng_wifi_scan_result_stamp(&r, b.ie, b.ie_len, b.age_ms, now, requestBytes);
+  r.age_ms = b.age_ms; r.elements_length = b.ie_len > sizeof r.elements ? sizeof r.elements : b.ie_len; memcpy(r.elements, b.ie, r.elements_length);
   r.rate_count = 0;
 }
 int copy_out(const apple80211req &rq, const void *src, size_t size) {
@@ -566,19 +564,8 @@ int apple80211(bool set, apple80211req &rq) {
         nw_wifi_status current; nw_wifi_status_get(&current);
         if (current.state >= NW_STA_AUTH) return EBUSY; // preserve pending teardown
       }
-      // 10: one name at 16/20, the scan type at 0x34; 86: up to ten names (WifiScan.h). Type 3 asks for the results already held.
-      uint32_t ssidLength = 0, scanType = 0; const uint8_t *ssid = nullptr;
-      if (type == kScanReq) {
-        if (copy_in(rq, out.raw, 0x80)) return EFAULT;
-        memcpy(&ssidLength, out.raw + 16, 4); ssid = out.raw + 20; memcpy(&scanType, out.raw + 0x34, 4);
-      } else {
-        if (copy_in(rq, out.raw, 0x204)) return EFAULT;
-        sheng_wifi_scan_multiple *names = reinterpret_cast<sheng_wifi_scan_multiple *>(out.raw + 0x900);
-        if (sheng_wifi_scan_multiple_parse(out.raw, rq.req_len < 0x204 ? rq.req_len : 0x204, names)) return EINVAL;
-        scanType = names->scan_type; sheng_wifi_scan_multiple_target(names, &ssid, &ssidLength);
-      }
-      { static unsigned said; if (said++ < 16) log(6, "wifi-net: scan request %d: scan type %u, ssid length %u, %d networks held", type, scanType, ssidLength, nw_wifi_bss_count()); }
-      if (scanType == SHENG_WIFI_SCAN_TYPE_CACHED && nw_wifi_bss_count() > 0) { gScanCursor = 0; gResultsShown = 24; return 0; }
+      uint8_t buf[0x80]; if (copy_in(rq, buf, sizeof buf)) return EFAULT;
+      uint32_t ssidLength; memcpy(&ssidLength, buf + 16, 4); const uint8_t *ssid = buf + 20;
       // joining or joined: a scan takes the radio off channel for seconds and the access point's beacons and handshake frames are missed, so
       // the daemon gets the last results instead
       if (st.state >= NW_STA_AUTH && nw_wifi_bss_count() > 0) {
@@ -643,7 +630,6 @@ int apple80211(bool set, apple80211req &rq) {
       for (unsigned i = 0; i < seenCount; i++) if (!strcmp(seen[i], key)) known = true;
       if (!known) { if (seenCount < 16) strlcpy(seen[seenCount++], key, sizeof seen[0]); log(6, "wifi-net: property %s set (accepted)", key); }
       return 0; }
-    case 382: case 503: case 560: return 0;   // stop a scan (it runs to its end), the peer interface's state, connection clean-up
     case 470: case 471: case 473: return 0;
     default: return EOPNOTSUPP;
     }
@@ -658,7 +644,7 @@ int apple80211(bool set, apple80211req &rq) {
   case kAuthType: w[0] = 1; w[1] = gAuthLower; w[2] = st.state >= NW_STA_ASSOC ? gAuthUpper : 0; w[3] = 0; return copy_out(rq, w, 16);
   case kPowerSave: return answer_value(rq, 0);
   case kCardCaps: {   // a bitmap, bit n in byte n / 8: AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval at 20 MHz
-    static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19, SHENG_WIFI_CAP_NAMED_SCAN, SHENG_WIFI_CAP_SCAN_DONE_EVENT };
+    static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
     for (uint8_t b : has) out.raw[b / 8] |= static_cast<uint8_t>(1u << (b % 8));
     return answer_bytes(rq, out.raw, 12); }
   case kPhyMode: w[0] = 1; w[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40; w[2] = st.state == NW_STA_UP ? 0x8 : 0; return copy_out(rq, w, 12);
@@ -682,20 +668,18 @@ int apple80211(bool set, apple80211req &rq) {
   case kScanResult: {
     nw_bss_info b; const int count = nw_wifi_bss_count();
     if (gScanCursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(gScanCursor), &b)) { gScanCursor = 0; return EIO; }   // after the last record
-    gScanCursor++; fill_result(out.res, b, rq.req_len);
+    gScanCursor++; fill_result(out.res, b);
     if (gResultsShown < 24) { ++gResultsShown; log(6, "wifi-net: scan result %u: %u MHz, %d dBm, %.*s", gScanCursor, b.freq_mhz, b.signal_dbm, b.ssid_len, reinterpret_cast<const char *>(b.ssid)); }
     return copy_out(rq, &out.res, sizeof out.res); }
   case kCurrentNetwork: {
     if (st.state < NW_STA_ASSOC) return ENOENT;
     nw_bss_info b; const int count = nw_wifi_bss_count();
     for (int i = 0; i < count; i++) if (!nw_wifi_bss_get(i, &b) && !memcmp(b.bssid, st.bssid, 6)) {
-      fill_result(out.res, b, rq.req_len); out.res.rssi = st.signal_dbm;
+      fill_result(out.res, b); out.res.rssi = st.signal_dbm;
       out.res.snr = st.signal_dbm > -95 && st.signal_dbm < 0 ? st.signal_dbm + 95 : 0;
       return copy_out(rq, &out.res, sizeof out.res);
     }
     return ENOENT; }
-  case kChannelsInfo: { const uint32_t none[4] = { 1, 0, 0, 0 }; return copy_out(rq, none, sizeof none); }   // an empty list
-  case 57: return answer_value(rq, 0);   // MCS index: not tracked
   default: return EOPNOTSUPP;
   }
 }

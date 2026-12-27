@@ -21,7 +21,8 @@
 // FastRPC reverse (listener) calls. Without that the sensor service 400 may never appear; level 3 records which QRTR services do.
 //
 // t970-sensors=<bits>:
-//   low nibble (level): 1 survey only (reads), 2 boot the SLPI and GLINK, 3 + QRTR (HELLO, servers), 4 + sensor client (accel stream)
+//   low nibble (level): 1 survey only (reads), 2 boot the SLPI and GLINK, 3 + QRTR (HELLO, servers), 4 + sensor client (accel stream),
+//   5 + the file server the hub reads its settings from (Android's sscrpcd; files from sensors.pack next to slpi.mbn)
 //   16  publish the accelerometer HID device (HidInputProbe.cpp)
 //   32  synthetic gravity instead of the SLPI (tests the iPadOS hookup): holds portrait unless bit 512 or t970-sensors-fake says
 //       otherwise (t970-sensors-fake=1..4 holds portrait, landscape left, upside down or landscape right; 0 cycles them every 8 s)
@@ -49,6 +50,7 @@ extern "C" {
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
 #include "T970Ssc.h"
+#include "T970RpcFs.h"
 int sheng_fw_open(const char *path, void **handle, uint64_t *size);
 int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void sheng_fw_close(void *handle);
@@ -74,7 +76,17 @@ volatile int32_t t970_sensors[16];
 volatile int32_t t970_accel[8];
 volatile uint32_t t970_sensors_srv[8];  // the first services announced over QRTR: service | instance << 16 (low 16 bits of each)
 char t970_sensors_text[96];
+char t970_sensors_crash[200];       // the hub's crash reason in full
+// The accelerometer's start: [0] ms of its SUID, [1] of our config, [2] of the first sample, [3] of a crash, [4] pin samples taken; then per
+// pin (123, 137, 134) control, interrupt setup before the config and after the sampling, high samples, level changes
+volatile uint32_t t970_sensors_pins[24];
+volatile uint32_t t970_sensors_events[16][3];  // events that are not SUID answers or samples: ms, id << 16 | length, first payload word
+volatile uint32_t t970_sensors_event_count;
+// The file server: [0] step (1 pack read, 2 stream routed, 3 attached, 4 listener open, 5 serving; negative: the step that failed),
+// [1] its error, [2] requests, [3] opens, [4] reads, [5] writes, [6] names not found, [7] refused requests, [8] sensor supply (1 on)
+volatile int32_t t970_sensors_rpc[9];
 }
+extern "C" volatile int32_t t970_audio_stats[16] __attribute__((weak_import));
 
 namespace {
 enum Stage {
@@ -123,6 +135,11 @@ void usbLog(const char *format, ...) {
     qcom_usb_debug_write(line, (size_t)n);
 }
 
+uint32_t nowMs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return (uint32_t)(ns / 1000000);
+}
 Window gSmemW, gMutex, gIpcc, gAoss;
 QcomSmem gSmem;
 QcomSmemPartition gPart;
@@ -196,11 +213,15 @@ void readCrashReason() {
     if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) ||
         qcom_smem_find(&gSmem, &global, kItemCrash, &at, &size) || !size)
         return;
-    char text[80];
+    char text[200];
     size_t n = 0;
     for (; n < sizeof text - 1 && n < size; ++n) {const char c = (char)gSmemW.va[at + n]; if (!c) break; text[n] = c >= 32 && c < 127 ? c : '.';}
     text[n] = 0;
-    if (n) {note("crash: ", text); usbLog("[sensors] slpi crash: %s", text);}
+    if (n) {
+        if (!t970_sensors_pins[3]) t970_sensors_pins[3] = nowMs();
+        memcpy(t970_sensors_crash, text, n + 1);
+        note("crash: ", text); usbLog("[sensors] slpi crash: %.120s", text);
+    }
 }
 
 // ---- secure world calls ----
@@ -258,6 +279,16 @@ int vote(uint32_t lcx, uint32_t lmx) {
     if (!&t970_rpmh_write) return -100;
     int rc = t970_rpmh_write("lcx.lvl", 0, lcx);
     if (!rc) rc = t970_rpmh_write("lmx.lvl", 0, lmx);
+    return rc;
+}
+// The sensor chips' own 1.8 V supply (DT sensor_vdd-supply, pm8150a L8). Without it the hub's drivers hang on their first bus transfer
+// and its watchdog stops the hub 5 s later. The DT names no mode for it, so none is written.
+int powerSensors(bool on) {
+    if (!&t970_rpmh_write) return -100;
+    if (!on) return t970_rpmh_write("ldoc8", 4, 0);
+    int rc = t970_rpmh_write("ldoc8", 0, 1800);
+    if (!rc) rc = t970_rpmh_write("ldoc8", 4, 1);
+    if (!rc) IOSleep(10);
     return rc;
 }
 bool readCmdDb(uint8_t *copy) {
@@ -418,7 +449,39 @@ void askSuid() {
     gClientState = 1;
     usbLog("[sensors] suid survey sent (%d lookups)", (int)t970_ssc[7]);
 }
+// Watches the sensors' interrupt pins for 3 s around the config, read only: the hub's driver stops itself when no data-ready interrupt
+// arrives, and this tells a silent sensor from a signal the hub does not get.
+void pinThread(void *, wait_result_t) {
+    static const struct {uint32_t gpio, tile;} pins[3] = {{123, 0x900000}, {137, 0x100000}, {134, 0x100000}};
+    Window w[3] = {};
+    uint32_t last[3] = {};
+    for (unsigned i = 0; i < 3; ++i) {
+        if (!mapWindow(w[i], 0x0f000000ull + pins[i].tile + pins[i].gpio * 0x1000ull, 0x1000)) return;
+        t970_sensors_pins[5 + 6 * i] = rd(w[i], 0);
+        t970_sensors_pins[6 + 6 * i] = rd(w[i], 8);
+        last[i] = rd(w[i], 4) & 1;
+    }
+    const uint32_t began = nowMs();
+    while (nowMs() - began < 3000) {
+        for (unsigned i = 0; i < 3; ++i) {
+            const uint32_t level = rd(w[i], 4) & 1;
+            if (level) t970_sensors_pins[9 + 6 * i] = t970_sensors_pins[9 + 6 * i] + 1;
+            if (level != last[i]) t970_sensors_pins[10 + 6 * i] = t970_sensors_pins[10 + 6 * i] + 1;
+            last[i] = level;
+            // While the sensor runs, not after a crash has already torn the setup down.
+            if (!t970_sensors_pins[3]) {t970_sensors_pins[7 + 6 * i] = rd(w[i], 0); t970_sensors_pins[8 + 6 * i] = rd(w[i], 8);}
+        }
+        t970_sensors_pins[4] = t970_sensors_pins[4] + 1;
+        IODelay(100);
+        if (t970_sensors_pins[4] % 8 == 0) IOSleep(1);
+    }
+    for (unsigned i = 0; i < 3; ++i) unmap(w[i]);
+}
+uint32_t gConfigWait = 6000;
 void configure() {
+    thread_t watch = nullptr;
+    if (kernel_thread_start(pinThread, nullptr, &watch) == KERN_SUCCESS) thread_deallocate(watch);
+    t970_sensors_pins[1] = nowMs();
     uint8_t payload[16];
     const size_t n = t970_sns_sensor_config(payload, sizeof payload, gHz);
     if (n && sendSns(kPortAccel, gAccel, T970_SNS_STD_SENSOR_CONFIG, payload, n)) {
@@ -516,7 +579,7 @@ void onEvent(void *, T970Suid suid, uint32_t msg_id, uint64_t, const uint8_t *pa
             snprintf(text, sizeof text, "%llx/%llx", (unsigned long long)gAccel.high, (unsigned long long)gAccel.low);
             note("accel suid ", text);
             stage(StSuid);
-            if (gLevel >= 4) configure();
+            t970_sensors_pins[0] = nowMs();  // the main loop sends the config a little later
         }
         return;
     }
@@ -525,11 +588,19 @@ void onEvent(void *, T970Suid suid, uint32_t msg_id, uint64_t, const uint8_t *pa
         int32_t status = -1;
         if (t970_sns_sensor_event(payload, length, data, 4, &status) >= 3) {
             const int32_t raw[3] = {t970_f32_scale(data[0], 1000), t970_f32_scale(data[1], 1000), t970_f32_scale(data[2], 1000)};
+            if (!t970_sensors_pins[2]) t970_sensors_pins[2] = nowMs();
             sample(raw, status);
         }
         return;
     }
     t970_accel[7] = (t970_accel[7] & 0xffff) | (((t970_accel[7] >> 16) + 1) & 0x7fff) << 16;
+    if (t970_sensors_event_count < 16) {
+        volatile uint32_t *e = t970_sensors_events[t970_sensors_event_count];
+        uint32_t first = 0;
+        memcpy(&first, payload, length < 4 ? length : 4);
+        e[0] = nowMs(); e[1] = msg_id << 16 | (uint32_t)(length & 0xffff); e[2] = first;
+        t970_sensors_event_count = t970_sensors_event_count + 1;
+    }
     if (msg_id == T970_SNS_STD_ERROR_EVENT) usbLog("[sensors] error event from %llx", (unsigned long long)suid.low);
 }
 
@@ -621,6 +692,7 @@ void serviceSmp2p() {
     if (changed & value & kFatal) readCrashReason();
     if ((value & kHandover) && !gHandedOver) {gHandedOver = true; vote(0, 0);}
 }
+void rpcPump();
 void serviceGlink() {
     if (!gGlinkStarted) return;
     if (!gGlink.rx.data) {
@@ -629,6 +701,7 @@ void serviceGlink() {
     }
     qcom_glink_poll(&gGlink);
     pump();
+    rpcPump();
     t970_sensors[8] = (int32_t)gGlink.rx_messages;
     t970_sensors[9] = (int32_t)gGlink.tx_messages;
     t970_sensors[10] = (int32_t)((gRouter && gRouter->up ? 1u : 0u) | (uint32_t)gGlink.version_agreed << 14 | (uint32_t)gGlink.broken << 15);
@@ -728,15 +801,19 @@ bool start() {
         fail(StRails, -2); release(gImage); return false;
     }
     if ((rc = vote(lcx, lmx))) {fail(StRails, rc); release(gImage); return false;}
+    rc = powerSensors(true);
+    t970_sensors_rpc[8] = rc ? rc : 1;
+    usbLog("[sensors] sensor supply on: %d", rc);
+    if (rc) {fail(StRails, rc); vote(0, 0); release(gImage); return false;}
     stage(StRails);
 
     if ((rc = authenticateHeader(gImage)) || (rc = loadSegments(gImage))) {
-        fail(StLoaded, rc); shutdownSlpi(); vote(0, 0); release(gImage); return false;
+        fail(StLoaded, rc); shutdownSlpi(); powerSensors(false); vote(0, 0); release(gImage); return false;
     }
     stage(StLoaded);
     const uint64_t began = mach_absolute_time();
     const ScmResult reset = scm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPasSlpi, 0, 0);
-    if (!scmOk(reset)) {fail(StStarted, -3000 - (int)reset.x1); shutdownSlpi(); vote(0, 0); release(gImage); return false;}
+    if (!scmOk(reset)) {fail(StStarted, -3000 - (int)reset.x1); shutdownSlpi(); powerSensors(false); vote(0, 0); release(gImage); return false;}
     stage(StStarted);
     usbLog("[sensors] slpi started (%d KiB)", (int)t970_sensors[6]);
     const bool ready = waitUntil(5000, [] {return (gSlave & (kReady | kFatal)) != 0;});
@@ -747,7 +824,7 @@ bool start() {
     if (!ready || (gSlave & kFatal)) {
         readCrashReason();
         fail(StReady, ready ? -5 : -60);
-        shutdownSlpi();
+        shutdownSlpi(); powerSensors(false);
         if (!gHandedOver) vote(0, 0);
         return false;
     }
@@ -756,6 +833,260 @@ bool start() {
     return true;
 }
 
+// ---- the hub's file server (level 5) ----
+// The hub finds its accelerometer only after reading its settings files, which Android's sscrpcd serves over FastRPC. This thread does
+// that job from memory. Message layouts follow NamiOS nami_adsp.c (APSL-2.0) and Linux drivers/misc/fastrpc.c.
+constexpr uint64_t kRpcPa = 0x8df00000;   // pil_cvp_region, 1 MiB past the audio buffer; its processor never runs here
+constexpr uint32_t kRpcBytes = 0x100000, kRpcStream = 0x541, kRpcArgs = 4, kRpcRequest = 4096, kRpcMaxRequest = 256 * 1024;
+constexpr uint32_t kRpcIntent = 64, kRpcIntents = 8, kRpcSensorsPd = 2;
+struct RpcMessage {int32_t client, thread; uint64_t ctx; uint32_t handle, scalars; uint64_t address, size;};
+static_assert(sizeof(RpcMessage) == 40, "FastRPC message");
+struct RpcArg {void *data; uint32_t length;};
+Window gRpcW;
+QcomGlinkChannel *gRpc;
+uint8_t gRpcStorage[kRpcIntent * kRpcIntents];
+RpcMessage gRpcOut;
+volatile uint32_t gRpcQueued, gRpcDone, gRpcUp;   // Queued: the link thread should send gRpcOut
+volatile uint64_t gRpcCtx;
+volatile int32_t gRpcResult;
+volatile uint64_t gRpcLast;    // when the hub last asked for something
+T970RpcFs *gFs;
+uint8_t *gRpcIn;
+
+void rpcState(void *, QcomGlinkChannel *, int up) {
+    usbLog("[sensors] fastrpc channel %s", up ? "up" : "down");
+    __atomic_store_n(&gRpcUp, up ? 1u : 0u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gRpcDone);
+}
+void rpcReceive(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
+    uint64_t ctx = 0; int32_t result = 0; uint32_t flags = 0;
+    if (length < 12) return;
+    memcpy(&ctx, data, 8);
+    memcpy(&result, data + 8, 4);
+    if (length >= 16) memcpy(&flags, data + 12, 4);
+    // Flag 1 and 2 are early hints of an answer that still follows in full.
+    if ((ctx & ~0xfull) != (gRpcCtx & ~0xfull) || flags == 1 || flags == 2) return;
+    gRpcResult = result;
+    __atomic_store_n(&gRpcDone, 1u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gRpcDone);
+}
+void rpcPump() {
+    if (!gRpc || !gRpc->up || !__atomic_load_n(&gRpcQueued, __ATOMIC_ACQUIRE)) return;
+    if (qcom_glink_send(&gGlink, gRpc, &gRpcOut, sizeof gRpcOut) == QcomGlinkOk) __atomic_store_n(&gRpcQueued, 0u, __ATOMIC_RELEASE);
+}
+void rpcChannel() {
+    static const QcomGlinkClient client = {rpcState, rpcReceive};
+    gRpc = qcom_glink_channel(&gGlink, "fastrpcglink-apps-dsp", kRpcIntent, kRpcIntents, gRpcStorage, &client, nullptr, 0);
+}
+// The hub's reads of our buffer pass the apps SMMU as stream 0x541. Send them through a bank with translation off, as T970Audio does.
+int rpcRoute() {
+    Window w = {};
+    if (!mapWindow(w, 0x15000000, 0x100000)) return -1;
+    int rc = -10;
+    const uint32_t id0 = rd(w, 0x20), id1 = rd(w, 0x24), streams = id0 & 0xff, banks = id1 & 0xff, first = (id1 >> 16) & 0xff;
+    const uint32_t shift = (id1 >> 31) ? 16 : 12, pages = 2u << ((id1 >> 28) & 7);
+    if (!streams || streams > 128 || !banks || banks > 128 || (((uint64_t)pages + banks) << shift) > 0x100000) {unmap(w); return -3;}
+    const uint64_t cbar = 1ull << shift, cba2r = cbar + 0x800;
+    auto bank = [&](uint32_t i) {return ((uint64_t)pages + i) << shift;};
+    for (unsigned attempt = 0; attempt < 5 && rc; ++attempt) {
+        bool used[128] = {};
+        uint32_t slot = 0xffff, chosen = 0xffff;
+        bool exists = false;
+        for (uint32_t i = 0; i < streams; ++i) {
+            const uint32_t smr = rd(w, 0x800 + 4 * i), s2cr = rd(w, 0xc00 + 4 * i);
+            if (!(smr & (1u << 31))) {if (slot == 0xffff) slot = i; continue;}
+            const bool translate = ((s2cr >> 16) & 3) == 0 && (s2cr & 0xff) < banks;
+            if (translate) used[s2cr & 0xff] = true;
+            if (((kRpcStream ^ smr) & ~(smr >> 16) & 0x7fff) == 0) {
+                // Somebody routed it already: usable only if that bank does not translate.
+                exists = true;
+                rc = translate && !(rd(w, bank(s2cr & 0xff)) & 1) ? 0 : -4;
+                usbLog("[sensors] stream %x already routed smr %x s2cr %x", (unsigned)kRpcStream, (unsigned)smr, (unsigned)s2cr);
+            }
+        }
+        if (exists) break;
+        if (slot == 0xffff) {rc = -5; break;}
+        for (uint32_t i = first; i < banks && chosen == 0xffff; ++i)
+            if (!used[i] && !(rd(w, bank(i)) & 1) && !(rd(w, bank(i) + 0x58) & 0xc00001feu)) chosen = i;
+        if (chosen == 0xffff) {rc = -6; break;}
+        wr(w, bank(chosen), 0);              // SCTLR: translation off
+        wr(w, cba2r + 4 * chosen, 1);
+        wr(w, cbar + 4 * chosen, 0x10000);   // stage 1 (off), stage 2 bypass
+        wr(w, 0xc00 + 4 * slot, chosen);
+        wr(w, 0x800 + 4 * slot, 0x80000000u | kRpcStream);
+        IOSleep(2);
+        // Wi-Fi and audio pick slots from the same table: check that nobody took ours in between.
+        if (rd(w, 0x800 + 4 * slot) == (0x80000000u | kRpcStream) && (rd(w, 0xc00 + 4 * slot) & 0x300ff) == chosen &&
+            !(rd(w, bank(chosen)) & 1) && rd(w, cbar + 4 * chosen) == 0x10000) rc = 0;
+        else if (rd(w, 0x800 + 4 * slot) == (0x80000000u | kRpcStream)) wr(w, 0x800 + 4 * slot, 0);
+        usbLog("[sensors] stream %x -> slot %u bank %u rc %d", (unsigned)kRpcStream, (unsigned)slot, (unsigned)chosen, rc);
+    }
+    unmap(w);
+    return rc;
+}
+// One call into the hub. args: inputs first, then outputs. Returns 0 when the hub answered; its own result goes to *result.
+int rpcInvoke(uint32_t handle, uint32_t method, unsigned inputs, unsigned outputs, RpcArg *args, int32_t *result, uint32_t limitMs) {
+    static uint32_t next;
+    const unsigned total = inputs + outputs;
+    uint32_t offset[kRpcArgs] = {}, meta = total * 40 + 16 * 8 + 64 * 4 + 4, end = meta;
+    if (total > kRpcArgs) return -22;
+    for (unsigned i = 0; i < total; ++i) {
+        if (!args[i].length) continue;
+        end = (end + 127) & ~127u;
+        if (args[i].length > kRpcBytes || end > kRpcBytes - args[i].length) return -12;
+        offset[i] = end;
+        end += args[i].length;
+    }
+    uint8_t *const base = const_cast<uint8_t *>(gRpcW.va);
+    bzero(base, meta);
+    for (unsigned i = 0; i < total; ++i) {
+        const uint64_t at = kRpcPa + offset[i];
+        const uint64_t buffer[2] = {args[i].length ? at : 0, args[i].length};
+        const uint32_t list[2] = {args[i].length ? 1u : 0u, i};
+        uint64_t page[2] = {};
+        if (args[i].length) {
+            const uint64_t from = at & ~4095ull, to = (at + args[i].length + 4095) & ~4095ull;
+            page[0] = from | (uint64_t)(kRpcStream & 0xf) << 32;
+            page[1] = to - from;
+            if (i < inputs) memcpy(base + offset[i], args[i].data, args[i].length);
+            else bzero(base + offset[i], args[i].length);
+        }
+        memcpy(base + 16 * i, buffer, 16);
+        memcpy(base + 16 * total + 8 * i, list, 8);
+        memcpy(base + 24 * total + 16 * i, page, 16);
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    next = next % 63 + 1;
+    gRpcCtx = (uint64_t)next << 4 | kRpcSensorsPd;
+    __atomic_store_n(&gRpcDone, 0u, __ATOMIC_RELEASE);
+    gRpcOut = {handle == 1 ? 0 : 1, 1, gRpcCtx, handle, method << 24 | inputs << 16 | outputs << 8,
+               kRpcPa | (uint64_t)(kRpcStream & 0xf) << 32, (end + 4095) & ~4095u};
+    __atomic_store_n(&gRpcQueued, 1u, __ATOMIC_RELEASE);
+    wake(kEvGlink);
+    for (uint32_t waited = 0; !__atomic_load_n(&gRpcDone, __ATOMIC_ACQUIRE); waited += 500) {
+        if (!gRpcUp || (limitMs && waited >= limitMs)) {__atomic_store_n(&gRpcQueued, 0u, __ATOMIC_RELEASE); return gRpcUp ? -60 : -57;}
+        assert_wait_timeout((event_t)&gRpcDone, THREAD_UNINT, 500, kMillisecondScale);
+        if (__atomic_load_n(&gRpcDone, __ATOMIC_ACQUIRE)) {clear_wait(current_thread(), THREAD_AWAKENED); break;}
+        thread_block(THREAD_CONTINUE_NULL);
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    *result = gRpcResult;
+    if (!gRpcResult)
+        for (unsigned i = inputs; i < total; ++i)
+            if (args[i].length) memcpy(args[i].data, base + offset[i], args[i].length);
+    return 0;
+}
+void rpcFail(int step, int error) {
+    t970_sensors_rpc[1] = error;
+    t970_sensors_rpc[0] = -step;
+    usbLog("[sensors] file server stopped at step %d: %d", step, error);
+}
+void rpcLog(const char *what, const char *name, uint32_t value) {
+    static unsigned lines;
+    if (lines++ < 120) usbLog("[sensors] hub: %s %s %x", what, name, (unsigned)value);
+}
+int rpcFiles() {
+    char dir[80] = "", path[112];
+    const bool chosen = PE_parse_boot_argn("t970-sensors-fw", dir, sizeof dir) && dir[0];
+    snprintf(path, sizeof path, "%s/sensors.pack", chosen ? dir : "/private/var/ngpu/firmware/slpi");
+    void *file = nullptr; uint64_t size = 0;
+    if (int rc = sheng_fw_open(path, &file, &size)) return rc;
+    uint8_t *pack = size && size < (8u << 20) ? static_cast<uint8_t *>(IOMallocData((vm_size_t)size)) : nullptr;
+    int rc = pack ? sheng_fw_read(file, 0, pack, (size_t)size) : -12;
+    sheng_fw_close(file);
+    if (rc) return rc;
+    gFs = static_cast<T970RpcFs *>(IOMallocZeroData(sizeof(T970RpcFs)));
+    gRpcIn = static_cast<uint8_t *>(IOMallocData(kRpcMaxRequest));
+    if (!gFs || !gRpcIn) return -12;
+    gFs->alloc = [](size_t n) -> void * {return IOMallocData(n);};
+    gFs->release = [](void *p, size_t n) {IOFreeData(p, n);};
+    gFs->log = rpcLog;
+    gFs->reply = static_cast<uint8_t *>(IOMallocData(T970_RPCFS_REPLY));
+    if (!gFs->reply) return -12;
+    rc = t970_rpcfs_load(gFs, pack, (size_t)size);
+    usbLog("[sensors] %d files for the hub", rc);
+    return rc > 0 ? 0 : -22;
+}
+int rpcListener() {
+    // remotectl opens the hub's default listener, which registers this process's file interface.
+    static char name[] = "adsp_default_listener";
+    uint32_t in[2] = {sizeof name, 256}, out[2] = {}, closeIn[2] = {}, closeOut = 0;
+    static char text[256];
+    int32_t result = 0;
+    RpcArg open[4] = {{in, 8}, {name, sizeof name}, {out, 8}, {text, sizeof text}};
+    int rc = rpcInvoke(0, 0, 2, 2, open, &result, 10000);
+    if (rc || result || out[1]) {text[sizeof text - 1] = 0; usbLog("[sensors] listener open %d/%x/%x %s", rc, (unsigned)result, (unsigned)out[1], text); return rc ? rc : -5;}
+    rc = rpcInvoke(out[0], 0, 0, 0, nullptr, &result, 10000);
+    const int registered = rc ? rc : result;
+    closeIn[0] = out[0];
+    RpcArg close[3] = {{closeIn, 8}, {&closeOut, 4}, {nullptr, 0}};
+    int32_t ignored = 0;
+    rpcInvoke(0, 1, 1, 2, close, &ignored, 10000);
+    if (registered) return registered;
+    rc = rpcInvoke(3, 3, 0, 0, nullptr, &result, 10000);   // adsp_listener init2
+    return rc ? rc : result;
+}
+void rpcThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "t970-sensors-files");
+    // Audio borrows a row of the same SMMU table while it starts; let it finish first.
+    unsigned audio = 0;
+    PE_parse_boot_argn("t970-audio", &audio, sizeof audio);
+    for (unsigned i = 0; audio && &t970_audio_stats && t970_audio_stats[0] >= 0 && t970_audio_stats[0] < 5 && i < 120; ++i) IOSleep(500);
+    for (unsigned i = 0; !gRpcUp && i < 240; ++i) IOSleep(250);
+    if (!gRpcUp) {rpcFail(1, -57); return;}
+    int rc = rpcFiles();
+    if (rc) {rpcFail(1, rc); return;}
+    t970_sensors_rpc[0] = 1;
+    if (!mapWindow(gRpcW, kRpcPa, kRpcBytes, kIOMapWriteCombineCache)) {rpcFail(2, -12); return;}
+    if ((rc = rpcRoute())) {rpcFail(2, rc); return;}
+    t970_sensors_rpc[0] = 2;
+    int32_t result = -1, client = 1;
+    RpcArg attach[1] = {{&client, 4}};
+    for (unsigned i = 0; i < 40; ++i) {
+        rc = rpcInvoke(1, 0, 1, 0, attach, &result, 5000);
+        if (!rc && !result) break;
+        if (i < 3) usbLog("[sensors] attach to the sensors process: %d/%x", rc, (unsigned)result);
+        IOSleep(250);
+    }
+    if (rc || result) {rpcFail(3, rc ? rc : result); return;}
+    t970_sensors_rpc[0] = 3;
+    if ((rc = rpcListener())) {rpcFail(4, rc); return;}
+    t970_sensors_rpc[0] = 5;
+    usbLog("[sensors] serving files to the hub");
+    uint32_t context = 0, code = 0xffffffffu, answer = 0;
+    for (;;) {
+        uint32_t in[4] = {context, code, answer, kRpcRequest}, out[4] = {};
+        RpcArg turn[4] = {{in, 16}, {gFs->reply, answer}, {out, 16}, {gRpcIn, kRpcRequest}};
+        rc = rpcInvoke(3, 4, 2, 2, turn, &result, 0);      // next2: hand back the last answer, wait for the next request
+        if (rc || result) {rpcFail(5, rc ? rc : result); return;}
+        context = out[0];
+        answer = 0;
+        if (out[3] > kRpcMaxRequest) {code = 2; continue;}
+        if (out[3] > kRpcRequest) {
+            uint32_t more[3] = {context, kRpcRequest, out[3] - kRpcRequest}, whole = 0;
+            RpcArg rest[3] = {{more, 12}, {&whole, 4}, {gRpcIn + kRpcRequest, more[2]}};
+            if (rpcInvoke(3, 5, 1, 2, rest, &result, 10000) || result) {code = 1; continue;}
+        }
+        code = t970_rpcfs_request(gFs, out[1], out[2], gRpcIn, out[3], &answer);
+        gRpcLast = mach_absolute_time();
+        const uint32_t counts[6] = {gFs->calls, gFs->opens, gFs->reads, gFs->writes, gFs->missing, gFs->errors};
+        for (unsigned i = 0; i < 6; ++i) t970_sensors_rpc[2 + i] = (int32_t)counts[i];
+        if (gFs->calls % 250 == 0) usbLog("[sensors] served %u requests, %u opens, %u not found, %u refused", counts[0], counts[1], counts[4], counts[5]);
+    }
+}
+// Once the hub has read its files its sensors exist, so ask again until it names an accelerometer.
+void askAgain() {
+    static uint64_t asked; static unsigned times;
+    if (gLevel < 5 || !gSnsFound || gClientState != 1 || !gRpcLast || t970_sensors_pins[0] || times >= 20) return;
+    uint64_t quiet = 0, since = 0;
+    const uint64_t now = mach_absolute_time();
+    absolutetime_to_nanoseconds(now - gRpcLast, &quiet);
+    absolutetime_to_nanoseconds(now - asked, &since);
+    if (now < gRpcLast || quiet < 2000000000ull || (asked && since < 5000000000ull)) return;
+    asked = now;
+    times++;
+    askSuid();
+}
 bool startGlink() {
     int rc = allocItem(kItemGlinkDesc, 32);
     if (!rc) rc = allocItem(kItemGlinkTx, kGlinkFifo);
@@ -770,6 +1101,7 @@ bool startGlink() {
     static const QcomGlinkClient router = {routerState, routerReceive};
     gRouter = qcom_glink_channel(&gGlink, "IPCRTR", kIntentSize, kIntentCount, gRouterStorage, &router, nullptr, 0);
     if (!gRouter) {fail(StGlink, -4); return false;}
+    if (gLevel >= 5) rpcChannel();
     serviceGlink();
     return true;
 }
@@ -810,6 +1142,10 @@ void sensorsThread(void *, wait_result_t) {
     PE_parse_boot_argn("t970-adsp", &adsp, sizeof adsp);
     PE_parse_boot_argn("t970-sensors-hz", &gHz, sizeof gHz);
     PE_parse_boot_argn("t970-sensors-axes", &gAxes, sizeof gAxes);
+    // The turned screen's top is the opposite short edge, so portrait is the other way up.
+    unsigned turned = 0;
+    if (!gAxes && PE_parse_boot_argn("t970-rot", &turned, sizeof turned) && turned) gAxes = 0x188;
+    PE_parse_boot_argn("t970-sensors-wait", &gConfigWait, sizeof gConfigWait);
     if (!gHz || gHz > 400) gHz = 25;
     gLevel = mode & 0xf;
     if ((mode & 32) && !gLevel) {fakeLoop(); return;}
@@ -845,8 +1181,18 @@ void sensorsThread(void *, wait_result_t) {
     gRouterStorage = static_cast<uint8_t *>(IOMallocData((vm_size_t)kIntentSize * kIntentCount));
     if (!gTx || !gRouterStorage) {fail(StMapped, -12); return;}
     if (!start() || !startGlink()) return;
+    if (gLevel >= 5) {
+        thread_t files = nullptr;
+        if (kernel_thread_start(rpcThread, nullptr, &files) == KERN_SUCCESS) thread_deallocate(files);
+    }
     // From here: doorbells (ours or forwarded) and a 20 ms poll while anything waits; otherwise once a second.
-    for (;;) service(waitEvents(gTxCount || !gOwnIrq ? 20 : 1000));
+    for (;;) {
+        service(waitEvents(gTxCount || !gOwnIrq ? 20 : 1000));
+        askAgain();
+        // The hub offers the accelerometer while its driver is still setting the chip up, so give it time before the first request.
+        if (gLevel >= 4 && gClientState == 1 && t970_sensors_pins[0] && !t970_sensors_pins[3] && nowMs() - t970_sensors_pins[0] >= gConfigWait)
+            configure();
+    }
 }
 }  // namespace
 

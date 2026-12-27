@@ -29,7 +29,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from kernel_target import TRIPLE, check_object  # noqa: E402
-TRIPLE = re.sub(r'(ios\d+\.\d+)\.\d+$', r'\1', TRIPLE)   # 27.0.1: the kernel's own objects carry 27.0, which check_object asks for
 
 OUT = ROOT / 'build/t970-wifi'
 RAW = OUT / 'raw'
@@ -393,7 +392,7 @@ def board_object(source, obj):
         i += 1
     command += ['-mgeneral-regs-only', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator',
                 '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-Wno-missing-designated-field-initializers',
-                '-I', str(record['directory']), '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(MODULE / 'include'), '-I', str(PACKAGE), *suppressions]
+                '-I', str(record['directory']), '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(MODULE / 'include'), *suppressions]
     r = subprocess.run(command, cwd=record['directory'], capture_output=True, text=True)
     if r.returncode:
         sys.stderr.write(r.stderr[:12000])

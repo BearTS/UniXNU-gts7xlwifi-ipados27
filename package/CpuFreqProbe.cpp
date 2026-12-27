@@ -61,9 +61,11 @@ struct Window {
 Window gDomain[3];
 unsigned gMode;
 // gts7xlwifi thermal step-down (v49: eight cores at their top levels reached 84-86 C within 60 s and the tablet reset). Every poll
-// (one log round, 2 s) reads the hottest TSENS sensor; at or above kHotC every voted domain drops two LUT levels, at or above
-// kWarmC one, below kCoolC it climbs back one. gThrottle is the drop applied below each domain's chosen level.
-constexpr int kHotC = 80, kWarmC = 72, kCoolC = 65;
+// (one log round, 2 s) reads the hottest TSENS sensor; at or above gHotC every voted domain drops two LUT levels, at or above
+// gWarmC one, below gCoolC it climbs back one. gThrottle is the drop applied below each domain's chosen level.
+// The old 72/65 limits held the tablet at half speed for good: it idles between them. Linux starts slowing this chip at 90 C.
+// cpu-warm=<C> moves the limits (default 80; 72 is the old upper limit).
+int gHotC = 86, gWarmC = 80, gCoolC = 76;
 constexpr unsigned kMaxThrottle = 12;
 unsigned gThrottle;
 int gTempC = -1000;
@@ -158,9 +160,9 @@ void thermalStep() {
     gTempC = hottestC();
     if (gTempC <= -1000) return;
     unsigned next = gThrottle;
-    if (gTempC >= kHotC) next = gThrottle + 2 > kMaxThrottle ? kMaxThrottle : gThrottle + 2;
-    else if (gTempC >= kWarmC) next = gThrottle + 1 > kMaxThrottle ? kMaxThrottle : gThrottle + 1;
-    else if (gTempC < kCoolC && gThrottle) next = gThrottle - 1;
+    if (gTempC >= gHotC) next = gThrottle + 2 > kMaxThrottle ? kMaxThrottle : gThrottle + 2;
+    else if (gTempC >= gWarmC) next = gThrottle + 1 > kMaxThrottle ? kMaxThrottle : gThrottle + 1;
+    else if (gTempC < gCoolC && gThrottle) next = gThrottle - 1;
     if (next == gThrottle) return;
     gThrottle = next;
     for (unsigned d = 0; d < 3; ++d) applyLevel(d);
@@ -383,9 +385,9 @@ void dvfsWorker(void *, wait_result_t) {
 // Mode 4: the TSENS throttle lowers each domain's top level (the worker's `limit`) by gThrottle instead of rewriting the levels.
 void dvfsThermal() {
     if (gTempC <= -1000) return;
-    if (gTempC >= kHotC) gThrottle = gThrottle + 2 > kMaxThrottle ? kMaxThrottle : gThrottle + 2;
-    else if (gTempC >= kWarmC) gThrottle = gThrottle + 1 > kMaxThrottle ? kMaxThrottle : gThrottle + 1;
-    else if (gTempC < kCoolC && gThrottle) --gThrottle;
+    if (gTempC >= gHotC) gThrottle = gThrottle + 2 > kMaxThrottle ? kMaxThrottle : gThrottle + 2;
+    else if (gTempC >= gWarmC) gThrottle = gThrottle + 1 > kMaxThrottle ? kMaxThrottle : gThrottle + 1;
+    else if (gTempC < gCoolC && gThrottle) --gThrottle;
 }
 void refreshRow() {
     char *out = native_cpufreq_row;
@@ -431,6 +433,10 @@ extern "C" void sheng_cpufreq_probe(void) {
     if (!mode || gLock) return;
     gLock = IOLockAlloc();
     if (!gLock) return;
+    unsigned warm = 0;
+    if (PE_parse_boot_argn("cpu-warm", &warm, sizeof(warm)) && warm >= 60 && warm <= 88) {
+        gWarmC = (int)warm; gHotC = gWarmC + 6; gCoolC = gWarmC - 4;
+    }
     native_cpufreq_stage = 1;
     gCapKHz = capMHz * 1000;
     for (unsigned d = 0; d < 3; ++d) mapWindow(gDomain[d], kDomainBase[d]);

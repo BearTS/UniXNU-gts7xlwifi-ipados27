@@ -14,7 +14,7 @@ H = W / 'out/gts7xlwifi/ipados-27.0.1-24A446/gts7xlwifi/tree/build'
 PINS = {'OS': '8a12cdad43f8f0d33dadcf01a800a560222baf40c05f71374c460ba57ba3a739',
         'SystemOS': 'd5b4873d35c85f96eaafaa31c59602b485afe33b5067eff1af67ba31204cdb4a'}
 IMAGES = {'OS': W / 'images/043-68950-668.dmg', 'SystemOS': W / 'images/043-69086-713.dmg'}
-PARTITION = (31218431 - 18635520 + 1) * 4096   # drivers/ShengUfs/DualBoot.h
+PARTITION = (31218431 - 13621760 + 1) * 4096   # drivers/ShengUfs/DualBoot.h
 SEED_GIB, RESERVE, GUARD = 30, 512 * MIB, 4 * MIB   # NativeUfs.cpp kDefaultReserveMiB and native_ufs_store_open
 
 def data_window(gib):

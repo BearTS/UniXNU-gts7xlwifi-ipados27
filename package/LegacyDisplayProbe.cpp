@@ -473,6 +473,25 @@ void native_legacy_client_enter(task_t task, uint32_t type) {
 	// native_legacy_client_pid for a later reader.
 }
 
+// t970-rot: the panel is mounted sideways for an iPad, so tell iPadOS its real portrait is a quarter turn away. libMobileGestalt reads
+// this for CoreAnimation, so it must be there before launchd starts. Status: 90 published, -1 not asked for, else the failure.
+volatile int native_t970_turned = -1;
+static void publishTurnedScreen()
+{
+	unsigned turned = 0;
+	if (!PE_parse_boot_argn("t970-rot", &turned, sizeof(turned)) || !turned) return;
+	const uint32_t degrees = 90;
+	uint32_t check = 0;
+	IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+	OSData *data = OSData::withBytes(&degrees, sizeof(degrees));
+	const bool set = chosen && data && chosen->setProperty("display-rotation", data);
+	OSData *back = set ? OSDynamicCast(OSData, chosen->getProperty("display-rotation")) : nullptr;
+	if (back && back->getLength() == sizeof(check)) memcpy(&check, back->getBytesNoCopy(), sizeof(check));
+	native_t970_turned = check == degrees ? (int)degrees : !chosen ? -2 : -3;
+	OSSafeReleaseNULL(data);
+	OSSafeReleaseNULL(chosen);
+}
+
 // sheng interposes two entries of a copied vtable here to count every framebuffer user client.
 // That is an offline instrument for its own qualification campaign, not part of the display
 // path, so this board only records the last client it saw.
@@ -540,6 +559,7 @@ __attribute__((noinline)) bool native_legacy_gop_mapping_observed(IOService *obj
 		int n = snprintf(shot, sizeof shot, "SCREENSHOT register=%d\n", native_screenshot_register_status);
 		if (n > 0) qcom_usb_debug_write(shot, (size_t)n);
 	}
+	publishTurnedScreen();
 	// offline-legacy-unit-scale=<1..3> publishes /chosen display-scale as an offline UI policy:
 	// that many actual scanout pixels per logical point. It changes only the published scale;
 	// the scanout copy still moves one actual pixel per pixel.

@@ -200,54 +200,13 @@ class T970Backlight : public IOService {
 
     static uint64_t now() {return mach_absolute_time();}
 
-    // iPadOS 27 works in nits: it reads IODisplayParameters BrightnessMilliNits and the calibration below, then sets brightness-nits
-    // (signed 16.16) and ramps by itself. Without them it never sets anything (kernel30 on the tablet: 0 requests). After sheng's
-    // AppleARMBacklight.cpp, which runs 24A446. The ends are this panel's own table (BacklightCore.h): DBV 10 = 2 nits,
-    // 2047 = 420 nits; between them the level is taken as linear.
-    enum : uint32_t {kMinNits = 2, kMidNits = 140, kMaxNits = 420};
-    static uint32_t milliNitsForLevel(uint32_t value) {
-        value = bl_clamp_level(value);
-        return kMinNits * 1000 + (uint32_t)((uint64_t)(value - kMinLevel) * (kMaxNits - kMinNits) * 1000 / (kMaxLevel - kMinLevel));
-    }
-    // Zero or less is the display going dark. It stays at the minimum: without the power button a dark panel could not be woken.
-    static uint32_t levelForNits(int32_t fixed) {
-        if (fixed <= (int32_t)(kMinNits << 16)) return kMinLevel;
-        if (fixed >= (int32_t)(kMaxNits << 16)) return kMaxLevel;
-        return kMinLevel + (uint32_t)(((uint64_t)(uint32_t)fixed - (kMinNits << 16)) * (kMaxLevel - kMinLevel) / ((uint64_t)(kMaxNits - kMinNits) << 16));
-    }
-    void setNumber(OSDictionary *into, const char *key, uint32_t value) {
-        OSNumber *number = OSNumber::withNumber((uint64_t)value, 32);
-        if (!number) return;
-        if (into) into->setObject(key, number); else setProperty(key, number);
-        number->release();
-    }
-    void publishCalibration() {
-        const int32_t table[] = {(int32_t)(kMinNits << 16), (int32_t)(kMidNits << 16), (int32_t)(kMaxNits << 16)};
-        if (OSData *marketing = OSData::withBytes(table, sizeof table)) {setProperty("backlight-marketing-table", marketing); marketing->release();}
-        // LmaxProduct is read as 4 bytes of 16.16, the other two as plain numbers.
-        if (OSData *top = OSData::withBytes(&table[2], sizeof table[2])) {setProperty("LmaxProduct", top); top->release();}
-        setNumber(nullptr, "LminProduct", kMinNits); setNumber(nullptr, "LmidProduct", kMidNits);
-        if (OSDictionary *calibration = OSDictionary::withCapacity(6)) {
-            setNumber(calibration, "lMinProduct", kMinNits << 16); setNumber(calibration, "lMidProduct", kMidNits << 16);
-            setNumber(calibration, "lMaxProduct", kMaxNits << 16); setNumber(calibration, "lMinPanel", kMinNits << 16);
-            setNumber(calibration, "lMidPanel", kMidNits << 16); setNumber(calibration, "lMaxPanel", kMaxNits << 16);
-            setProperty("backlight-calibration-parameters", calibration);
-            calibration->release();
-        }
-    }
     void publish(uint32_t value) {
-        OSDictionary *brightness = OSDictionary::withCapacity(3), *parameters = OSDictionary::withCapacity(2);
+        OSDictionary *brightness = OSDictionary::withCapacity(3), *parameters = OSDictionary::withCapacity(1);
         OSNumber *min = OSNumber::withNumber((uint64_t)kMinLevel, 32), *max = OSNumber::withNumber((uint64_t)kMaxLevel, 32),
                  *current = OSNumber::withNumber((uint64_t)value, 32);
         if (brightness && parameters && min && max && current) {
             brightness->setObject("min", min); brightness->setObject("max", max); brightness->setObject("value", current);
             parameters->setObject("brightness", brightness);
-            if (OSDictionary *milliNits = OSDictionary::withCapacity(3)) {
-                setNumber(milliNits, "min", kMinNits * 1000); setNumber(milliNits, "max", kMaxNits * 1000);
-                setNumber(milliNits, "value", milliNitsForLevel(value));
-                parameters->setObject("BrightnessMilliNits", milliNits);
-                milliNits->release();
-            }
             setProperty("IODisplayParameters", parameters);
         }
         OSSafeReleaseNULL(min); OSSafeReleaseNULL(max); OSSafeReleaseNULL(current);
@@ -317,7 +276,6 @@ class T970Backlight : public IOService {
         // level the visible test left.
         native_backlight_stats[0] = 16;
         self->level = gLevel;
-        self->publishCalibration();
         self->publish(self->level);
         // Only the built-in display gets backlight-control, and only with the conformance above:
         // sheng measured (int-236) that publishing it without the AppleARMBacklight conformance
@@ -342,19 +300,13 @@ public:
     IOReturn setProperties(OSObject *properties) override {
         OSDictionary *dictionary = OSDynamicCast(OSDictionary, properties);
         if (!dictionary) return kIOReturnBadArgument;
-        uint32_t goal;
-        uint64_t milliseconds = 0;
-        if (OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"))) {
-            goal = levelForNits((int32_t)nits->unsigned32BitValue());
-        } else if (OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"))) {
-            OSNumber *fadePeriod = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
-            const int32_t requested = (int32_t)brightness->unsigned32BitValue();
-            goal = requested < 0 ? 0 : (uint32_t)requested > kMaxLevel ? kMaxLevel : (uint32_t)requested;
-            milliseconds = fadePeriod ? ((uint64_t)fadePeriod->unsigned32BitValue() * 1000) >> 16 : 0;
-            if (milliseconds > 5000) milliseconds = 5000;
-        } else {
-            return kIOReturnSuccess;
-        }
+        OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"));
+        if (!brightness) return kIOReturnSuccess;
+        OSNumber *fadePeriod = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
+        const int32_t requested = (int32_t)brightness->unsigned32BitValue();
+        const uint32_t goal = requested < 0 ? 0 : (uint32_t)requested > kMaxLevel ? kMaxLevel : (uint32_t)requested;
+        uint64_t milliseconds = fadePeriod ? ((uint64_t)fadePeriod->unsigned32BitValue() * 1000) >> 16 : 0;
+        if (milliseconds > 5000) milliseconds = 5000;
         bump(1);
         native_backlight_request[0] = (int32_t)goal;
         native_backlight_request[1] = (int32_t)milliseconds;

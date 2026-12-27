@@ -2,7 +2,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index c85a44b..9b84ea6 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -9064,6 +9064,66 @@ native_staged_apps_union(proc_t p, user_addr_t scratch)
+@@ -9064,6 +9064,70 @@ native_staged_apps_union(proc_t p, user_addr_t scratch)
  	    "/Applications/Weather.app/Info.plist", &native_staged_union_stage, &native_staged_union_status);
  }
  
@@ -29,11 +29,15 @@ index c85a44b..9b84ea6 100644
 +		native_t970_migrate[0] = 2;
 +		return;
 +	}
-+	if (vnode_lookup(native_staged_apps_marker, VNODE_LOOKUP_NOFOLLOW, &vp, ctx)) {
++	/* migrate-once=1 asks for it without staged apps: a skipped first migration leaves apps without their data folders. */
++	unsigned force = 0;
++	PE_parse_boot_argn("migrate-once", &force, sizeof(force));
++	if (!vnode_lookup(native_staged_apps_marker, VNODE_LOOKUP_NOFOLLOW, &vp, ctx)) {
++		vnode_put(vp);
++	} else if (force != 1) {
 +		native_t970_migrate[0] = -1;
 +		return;
 +	}
-+	vnode_put(vp);
 +	char to[128];
 +	for (int i = 0; i < 2; i++) {
 +		/* The scratch is one 4 KiB page; the mount arguments end below 0xa00 and the staged-apps copy is finished. */
@@ -69,7 +73,7 @@ index c85a44b..9b84ea6 100644
  static int
  native_owner_data_prepare(proc_t p, user_addr_t scratch)
  {
-@@ -9126,6 +9186,7 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -9126,6 +9190,7 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	if (!error) native_owner_data_stage = 4;
  	if (!error) native_gpu_addon_prepare(p, scratch);
  	if (!error) native_staged_apps_prepare(p, scratch, data_mount);

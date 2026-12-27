@@ -59,9 +59,9 @@ extern "C" void nw_wifi_wr_note(uint32_t off, uint32_t v);   // T970Ath11k.c wri
 extern "C" {
 // The module's messages, a ring of 512 lines (newest at native_wifi_text_n - 1), and those of level 6 and below in a ring of their own;
 // BootLog.c prints the first (the names are UniXNU-sheng's, so the same log reader applies).
-char native_wifi_text[64][112];   // iPadOS 27: 64 and 32 lines, the kernel's native __DATA has no room for more
+char native_wifi_text[512][112];
 volatile uint32_t native_wifi_text_n;
-char native_wifi_note[32][112];
+char native_wifi_note[128][112];
 volatile uint32_t native_wifi_note_n;
 // Stage 6: [0] checkpoint: the step about to run (0x10 delay, 0x101.. SMMU context: 0x101 map, 0x102 ID registers, 0x103 SMR scan,
 // 0x104 bank choice (0x1800|i before bank i's SCTLR/FSR reads, 0x1c00 chosen; [12] the
@@ -505,10 +505,10 @@ void pLog(int level, const char *line) {
     recent[0] = h;
     const uint64_t now = pNow();
     if (!first) first = now;
-    const uint32_t i = __atomic_fetch_add(const_cast<uint32_t *>(&native_wifi_text_n), 1u, __ATOMIC_RELAXED) % 64;
+    const uint32_t i = __atomic_fetch_add(const_cast<uint32_t *>(&native_wifi_text_n), 1u, __ATOMIC_RELAXED) % 512;
     snprintf(native_wifi_text[i], sizeof native_wifi_text[i], "%u %d %.100s", static_cast<uint32_t>(now - first), level, line);
     if (level <= 6) {
-        const uint32_t j = __atomic_fetch_add(const_cast<uint32_t *>(&native_wifi_note_n), 1u, __ATOMIC_RELAXED) % 32;
+        const uint32_t j = __atomic_fetch_add(const_cast<uint32_t *>(&native_wifi_note_n), 1u, __ATOMIC_RELAXED) % 128;
         memcpy(native_wifi_note[j], native_wifi_text[i], sizeof native_wifi_note[j]);
     }
     if (has(line, "MHI_CB_EE_RDDM") || has(line, "smmu") || has(line, "stuck:")) sdom::sample();
@@ -1122,17 +1122,7 @@ extern "C" void t970_wifi_stack_run(uint64_t barPa) {
         if (!netDone && nw_wifi_stats.stage >= 4) {netDone = true; netStart();}
         if (!busy) {
             if (gMsiAttached) {const unsigned wait = nw_wifi_wait_ms(1000); if (wait) msiWait(wait);}
-            else {
-                // Polled: 1 ms while frames move, then slower, so an idle link does not wake a core hundreds of times a second (run 6:
-                // 480 polls/s with no network joined). A frame to send or a control call wakes the wait early (t970_wifi_wake).
-                static unsigned idleRounds, seenFrames;
-                const unsigned frames = nw_wifi_stats.frames;
-                if (frames != seenFrames || nw_wifi_stats.stage < 4) {seenFrames = frames; idleRounds = 0;}
-                else if (idleRounds < 1000) ++idleRounds;
-                const unsigned most = idleRounds < 8 ? 1 : idleRounds < 12 ? 4 : 12;   // a beacon each 102 ms must not hold it at 1 ms
-                const unsigned wait = most == 1 ? 1 : nw_wifi_wait_ms(most);
-                if (wait) msiWait(wait);
-            }
+            else IOSleep(1);
         } else if ((rounds & 63) == 0) thread_yield_to_preemption();
         if ((rounds & 63) == 0) {
             st[1] = nw_wifi_stats.stage | nw_wifi_stats.scans << 8 | nw_wifi_stats.bss_seen << 16;

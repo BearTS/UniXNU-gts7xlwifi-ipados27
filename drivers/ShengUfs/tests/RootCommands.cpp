@@ -124,7 +124,7 @@ static void testWholeUserdataRouting()
 static void testWritesStayInPartition()
 {
   std::array<uint8_t,8192> src{};
-  const uint64_t first=18635520,last=31218431;
+  const uint64_t first=13621760,last=31218431;
   reset();
   ufs_test_own(1,0);
   assert(ufs_test_store_open(0,0xfffffffe));

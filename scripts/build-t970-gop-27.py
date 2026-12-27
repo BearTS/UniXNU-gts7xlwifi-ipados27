@@ -279,7 +279,7 @@ def compile_bsd(source, output, extra=()):
 
 
 source=DEVICE/'drivers/GopFramebuffer27/NativeLegacyDisplay.cpp'
-if hashlib.sha256(source.read_bytes()).hexdigest()!='bf83ef6874a21d90cfa4c73b48269810d82990f06216a7a645af1ffcd37c39ba':
+if hashlib.sha256(source.read_bytes()).hexdigest()!='dfcc06a27c4298115b4e889c34ff498ba271ba61bbc51e25168ea288378cab0d':
     raise SystemExit('Unexpected GopFramebuffer backend source')
 # The firmware GOP is already the active primary display. In 24A446 the
 # original swap_submit drops valid swaps (returning success) when requested=0.

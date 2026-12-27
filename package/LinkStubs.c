@@ -156,3 +156,12 @@ long native_ufs_store_write_cached(void);
 __attribute__((weak)) long native_ufs_store_write_cached(void) { return 0; }
 long ml_static_mfree_prepare(void);
 __attribute__((weak)) long ml_static_mfree_prepare(void) { return 0; }
+
+#ifndef T970_IPADOS27
+// Log rows only the iPadOS 27 display and trace code fills; they read as zero here.
+T970_WEAK volatile uint32_t native_legacy_formats[10], native_t970_early[3], native_t970_frame[4], native_t970_qos[8];
+T970_WEAK unsigned boot_cpu_rows(char rows[][300], unsigned max);
+T970_WEAK unsigned boot_cpu_rows(char rows[][300], unsigned max) { (void)rows; (void)max; return 0; }
+T970_WEAK unsigned t970_wake_rows(char rows[][120], unsigned max);
+T970_WEAK unsigned t970_wake_rows(char rows[][120], unsigned max) { (void)rows; (void)max; return 0; }
+#endif

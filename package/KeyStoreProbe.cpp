@@ -40,13 +40,8 @@ bool native_aks_state_enabled(void) {
 uint32_t native_aks_lock_state(void) {
     static int cached = -1;
     if (cached < 0) {
-#if T970_IPADOS27
-        const unsigned standard = 3;   // Data starts without a passcode; 0 made iPadOS 27 ask for one (Mi 10T port)
-#else
-        const unsigned standard = 0;
-#endif
-        unsigned value = standard;
-        if (!PE_parse_boot_argn("aks-sls", &value, sizeof(value)) || value > 7) value = standard;
+        unsigned value = 0;
+        if (!PE_parse_boot_argn("aks-sls", &value, sizeof(value)) || value > 7) value = 0;
         cached = (int)value;
     }
     return (uint32_t)cached;
@@ -110,13 +105,8 @@ void native_aks_call(uint32_t selector, int32_t result) {
 }
 static void native_keyevents_probe(void) {
     unsigned enabled = 0, original = 0;
-#if T970_IPADOS27
-    if (!PE_parse_boot_argn("offline-key-events", &enabled, sizeof(enabled))) enabled = native_aks_state_enabled();
-    if (enabled != 1 || native_keyevents_stage) return;
-#else
     if (!PE_parse_boot_argn("offline-key-events", &enabled, sizeof(enabled)) || enabled != 1 ||
         native_keyevents_stage) return;
-#endif
     native_keyevents_stage = 1;
     PE_parse_boot_argn("offline-keystore", &original, sizeof(original));
     native_keyevents_status = kIOReturnNotPermitted;
